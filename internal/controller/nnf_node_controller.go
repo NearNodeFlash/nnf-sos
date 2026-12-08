@@ -549,6 +549,11 @@ func (r *NnfNodeReconciler) checkFencedStatus(ctx context.Context, node *nnfv1al
 	return nil
 }
 
+// driveStatusChanged reports a change worth logging: not a drive's first status, and not its exit from Starting.
+func driveStatusChanged(oldStatus, newStatus nnfv1alpha11.NnfResourceStatusType) bool {
+	return oldStatus != "" && oldStatus != nnfv1alpha11.ResourceStarting && oldStatus != newStatus
+}
+
 // Update the Drives status of the NNF Node if necessary
 func updateDrives(node *nnfv1alpha11.NnfNode, log logr.Logger) error {
 	storageService := nvme.NewDefaultStorageService()
@@ -576,6 +581,9 @@ func updateDrives(node *nnfv1alpha11.NnfNode, log logr.Logger) error {
 		}
 
 		drive.Slot = fmt.Sprintf("%d", storage.Location.PartLocation.LocationOrdinalValue)
+		if newStatus := nnfv1alpha11.ResourceStatus(storage.Status); driveStatusChanged(drive.Status, newStatus) {
+			log.Info("Drive status changed", "slot", drive.Slot, "lastKnownSerial", drive.SerialNumber, "oldStatus", drive.Status, "newStatus", newStatus)
+		}
 		drive.NnfResourceStatus = nnfv1alpha11.NnfResourceStatus{
 			ID:     storage.Id,
 			Name:   storage.Name,
