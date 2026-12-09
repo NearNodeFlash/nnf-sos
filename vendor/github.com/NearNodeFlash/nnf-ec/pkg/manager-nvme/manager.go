@@ -752,6 +752,7 @@ func (s *Storage) findVolume(volumeId string) *Volume {
 
 func (s *Storage) notify(newState sf.ResourceState) {
 	if newState != s.state {
+		s.log.Info("Storage state changed", "oldState", s.state, "newState", newState)
 		s.state = newState
 		event.EventManager.Publish(msgreg.NvmeStateChangeNnf(strconv.FormatInt(s.slot, 10), s.modelNumber, s.serialNumber))
 	}

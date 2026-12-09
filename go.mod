@@ -5,7 +5,7 @@ go 1.26.7
 require (
 	github.com/DataWorkflowServices/dws v0.0.1-0.20260917212251-497364aa69a5
 	github.com/NearNodeFlash/lustre-fs-operator v0.0.1-0.20260918165106-a84343bd4e6e
-	github.com/NearNodeFlash/nnf-ec v0.0.1-0.20261029142447-c46398e425f5
+	github.com/NearNodeFlash/nnf-ec v0.0.1-0.20261209133619-01389f181dac
 	github.com/fsnotify/fsnotify v1.6.0
 	github.com/ghodss/yaml v1.0.0
 	github.com/go-logr/logr v1.4.2
