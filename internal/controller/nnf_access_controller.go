@@ -1428,29 +1428,32 @@ func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, n
 	computeName := clientMount.GetNamespace()
 
 	// Find the name of the Rabbit attached to the compute node
-	rabbitName, err := r.getRabbitFromClientMount(ctx, clientMount, view)
+	rabbitName, external, err := r.getRabbitFromClientMount(ctx, clientMount, view)
 	if err != nil {
 		return false, false, err
 	}
 
-	// Get the Storage resource for the Rabbit
-	// The Storage controller syncs compute node status from NnfNode.Status.Servers to Storage.Status.Access.Computes
-	// This includes marking fenced compute nodes
-	storage, err := view.storageForRabbit(ctx, rabbitName)
-	if err != nil {
-		return false, false, dwsv1alpha7.NewResourceError("could not get Storage %v", types.NamespacedName{Name: rabbitName, Namespace: corev1.NamespaceDefault}).WithError(err).WithMajor()
-	}
+	// An external compute has no Rabbit, so there is no Storage that describes it.
+	if !external {
+		// Get the Storage resource for the Rabbit
+		// The Storage controller syncs compute node status from NnfNode.Status.Servers to Storage.Status.Access.Computes
+		// This includes marking fenced compute nodes
+		storage, err := view.storageForRabbit(ctx, rabbitName)
+		if err != nil {
+			return false, false, dwsv1alpha7.NewResourceError("could not get Storage %v", types.NamespacedName{Name: rabbitName, Namespace: corev1.NamespaceDefault}).WithError(err).WithMajor()
+		}
 
-	// Check the status of the compute node in the Storage resource to determine if it's offline or fenced
-	for _, compute := range storage.Status.Access.Computes {
-		if compute.Name == computeName {
-			if compute.Status == dwsv1alpha7.FencedStatus {
-				return true, true, nil // offline=true, fenced=true
+		// Check the status of the compute node in the Storage resource to determine if it's offline or fenced
+		for _, compute := range storage.Status.Access.Computes {
+			if compute.Name == computeName {
+				if compute.Status == dwsv1alpha7.FencedStatus {
+					return true, true, nil // offline=true, fenced=true
+				}
+				if compute.Status == dwsv1alpha7.OfflineStatus {
+					return true, false, nil // offline=true, fenced=false
+				}
+				break
 			}
-			if compute.Status == dwsv1alpha7.OfflineStatus {
-				return true, false, nil // offline=true, fenced=false
-			}
-			break
 		}
 	}
 
@@ -1533,6 +1536,10 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 	for _, computeName := range clientList {
 		rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
 		if err == nil && !found {
+			// An external compute has no Rabbit, so it cannot be fenced.
+			if external, _ := view.isExternalCompute(ctx, computeName); external {
+				continue
+			}
 			err = errComputeNotListed(computeName)
 		}
 		if err != nil {
@@ -1570,24 +1577,35 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 }
 
 // getRabbitFromClientMount finds the name of the Rabbit that is physically connected to the ClientMount's
-// compute node
-func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (string, error) {
+// compute node. external is true, with no Rabbit name, for an external compute.
+func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (rabbitName string, external bool, err error) {
 	// If the ClientMount has a block device reference that points to an NnNodeStorage, use the namespace of the NnfNodeStorage
 	// as the Rabbit name
 	if clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Kind == reflect.TypeOf(nnfv1alpha11.NnfNodeStorage{}).Name() {
-		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, nil
+		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, false, nil
 	}
 
-	rabbitName, found, err := view.rabbitForCompute(ctx, clientMount.GetNamespace())
+	computeName := clientMount.GetNamespace()
+
+	rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
-	if !found {
-		return "", errComputeNotListed(clientMount.GetNamespace())
+	if found {
+		return rabbitName, false, nil
 	}
 
-	return rabbitName, nil
+	external, err = view.isExternalCompute(ctx, computeName)
+	if err != nil {
+		return "", false, err
+	}
+
+	if !external {
+		return "", false, errComputeNotListed(computeName)
+	}
+
+	return "", true, nil
 }
 
 // For rabbit mounts, use unique index mount directories that consist of <namespace>-<index>.  These

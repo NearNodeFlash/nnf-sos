@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -81,12 +82,13 @@ func (c *accessStubClient) List(ctx context.Context, list client.ObjectList, opt
 	return nil
 }
 
-// newAccessStub describes rabbit-1 with compute-1 and compute-2, and rabbit-2 with compute-3.
+// newAccessStub describes rabbit-1 with compute-1 and compute-2, rabbit-2 with compute-3, and external-1.
 func newAccessStub() *accessStubClient {
 	return &accessStubClient{
 		systemConfiguration: &dwsv1alpha7.SystemConfiguration{
 			ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: corev1.NamespaceDefault},
 			Spec: dwsv1alpha7.SystemConfigurationSpec{
+				ExternalComputeNodes: []dwsv1alpha7.SystemConfigurationExternalComputeNode{{Name: "external-1"}},
 				StorageNodes: []dwsv1alpha7.SystemConfigurationStorageNode{
 					{Type: "Rabbit", Name: "rabbit-1", ComputesAccess: []dwsv1alpha7.SystemConfigurationComputeNodeReference{
 						{Name: "compute-1", Index: 0}, {Name: "compute-2", Index: 1},
@@ -122,6 +124,13 @@ func accessStubSystemStatus(nodes map[string]dwsv1alpha7.SystemNodeStatus) *dwsv
 
 func accessStubReconciler(stub *accessStubClient) *NnfAccessReconciler {
 	return &NnfAccessReconciler{Client: stub, Log: logr.Discard()}
+}
+
+// accessStubLoggingReconciler also returns the log lines the reconciler writes.
+func accessStubLoggingReconciler(stub *accessStubClient) (*NnfAccessReconciler, *[]string) {
+	lines := &[]string{}
+	logger := funcr.New(func(prefix, args string) { *lines = append(*lines, args) }, funcr.Options{})
+	return &NnfAccessReconciler{Client: stub, Log: logger}, lines
 }
 
 // accessStubComputeAccess is a compute NnfAccess for a Lustre file system.
@@ -163,6 +172,16 @@ func accessStubLocalClientMount(access *nnfv1alpha11.NnfAccess, node string, rab
 	clientMount.Spec.Mounts[0].Device.Type = dwsv1alpha7.ClientMountDeviceTypeLVM
 	clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference = corev1.ObjectReference{
 		Kind: "NnfNodeStorage", Name: "stub-0", Namespace: rabbit,
+	}
+	return clientMount
+}
+
+// accessStubFinishedClientMount has been claimed and has reached the access's desired state.
+func accessStubFinishedClientMount(access *nnfv1alpha11.NnfAccess, node string) dwsv1alpha7.ClientMount {
+	clientMount := accessStubLustreClientMount(access, node)
+	clientMount.Finalizers = []string{finalizerNnfClientMount}
+	clientMount.Status.Mounts = []dwsv1alpha7.ClientMountInfoStatus{
+		{State: dwsv1alpha7.ClientMountState(access.Spec.DesiredState), Ready: true},
 	}
 	return clientMount
 }
@@ -394,6 +413,83 @@ func TestAccessFencedLookupsUnchanged(t *testing.T) {
 		err := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, newAccessSystemView(stub))
 		if err == nil || err.Severity != dwsv1alpha7.SeverityFatal || !strings.Contains(err.Error(), "compute-3") {
 			t.Fatalf("got %v, want a fatal error naming compute-3", err)
+		}
+	})
+}
+
+func TestAccessOfflineCheckSkipsExternalCompute(t *testing.T) {
+	ctx := context.Background()
+	access := accessStubComputeAccess("unmounted")
+
+	t.Run("external compute has no Rabbit to check", func(t *testing.T) {
+		stub := newAccessStub()
+		clientMount := accessStubLustreClientMount(access, "external-1")
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		if offline || fenced || err != nil {
+			t.Fatalf("got (%v, %v, %v), want (false, false, nil)", offline, fenced, err)
+		}
+		if stub.gets["Storage"] != 0 {
+			t.Fatalf("Storage was read %d times, want 0", stub.gets["Storage"])
+		}
+	})
+
+	t.Run("external compute Disabled in SystemStatus is offline", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemStatus = accessStubSystemStatus(map[string]dwsv1alpha7.SystemNodeStatus{"external-1": dwsv1alpha7.SystemNodeStatusDisabled})
+		clientMount := accessStubLustreClientMount(access, "external-1")
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		if !offline || fenced || err != nil {
+			t.Fatalf("got (%v, %v, %v), want (true, false, nil)", offline, fenced, err)
+		}
+	})
+
+	t.Run("compute listed as both attached and external is checked against its Rabbit", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemConfiguration.Spec.ExternalComputeNodes = append(stub.systemConfiguration.Spec.ExternalComputeNodes,
+			dwsv1alpha7.SystemConfigurationExternalComputeNode{Name: "compute-1"})
+		stub.storages["rabbit-1"] = accessStubStorage("rabbit-1", map[string]dwsv1alpha7.ResourceStatus{"compute-1": dwsv1alpha7.FencedStatus})
+		clientMount := accessStubLustreClientMount(access, "compute-1")
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		if !offline || !fenced || err != nil {
+			t.Fatalf("got (%v, %v, %v), want (true, true, nil)", offline, fenced, err)
+		}
+	})
+}
+
+func TestAccessUnmountCompletesWithExternalCompute(t *testing.T) {
+	stub := newAccessStub()
+	access := accessStubComputeAccess("unmounted")
+	nodes := []string{"compute-1", "external-1"}
+	for _, node := range nodes {
+		stub.clientMounts = append(stub.clientMounts, accessStubFinishedClientMount(access, node))
+	}
+
+	ready, err := accessStubReconciler(stub).getClientMountStatus(context.Background(), access, nodes, newAccessSystemView(stub))
+	if !ready || err != nil {
+		t.Fatalf("got (%v, %v), want (true, nil)", ready, err)
+	}
+}
+
+func TestAccessFencedChecksSkipExternalCompute(t *testing.T) {
+	ctx := context.Background()
+	access := accessStubComputeAccess("unmounted")
+	clientList := []string{"compute-1", "external-1"}
+
+	t.Run("getFencedComputes", func(t *testing.T) {
+		stub := newAccessStub()
+		reconciler, lines := accessStubLoggingReconciler(stub)
+		fenced, err := reconciler.getFencedComputes(ctx, access, clientList,
+			[]dwsv1alpha7.ClientMount{accessStubLustreClientMount(access, "compute-1")}, newAccessSystemView(stub))
+		if len(fenced) != 0 || err != nil || len(*lines) != 0 {
+			t.Fatalf("got (%v, %v) and log %v, want (empty, nil) and no log", fenced, err, *lines)
+		}
+	})
+
+	t.Run("detectFencedComputes", func(t *testing.T) {
+		stub := newAccessStub()
+		reconciler, lines := accessStubLoggingReconciler(stub)
+		if err := reconciler.detectFencedComputes(ctx, access, clientList, newAccessSystemView(stub)); err != nil || len(*lines) != 0 {
+			t.Fatalf("got %v and log %v, want nil and no log", err, *lines)
 		}
 	})
 }
