@@ -23,6 +23,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -253,6 +254,18 @@ func TestAccessSystemViewLookups(t *testing.T) {
 		stub.systemConfiguration = nil
 		_, _, err := newAccessSystemView(stub).rabbitForCompute(ctx, "compute-1")
 		requireMajorError(t, err, "could not get SystemConfiguration")
+
+		_, err = newAccessSystemView(stub).isExternalCompute(ctx, "external-1")
+		requireMajorError(t, err, "could not get SystemConfiguration")
+	})
+
+	t.Run("external compute", func(t *testing.T) {
+		view := newAccessSystemView(newAccessStub())
+		for compute, want := range map[string]bool{"external-1": true, "compute-1": false, "ghost-1": false} {
+			if external, err := view.isExternalCompute(ctx, compute); external != want || err != nil {
+				t.Errorf("isExternalCompute(%s): got (%v, %v), want (%v, nil)", compute, external, err, want)
+			}
+		}
 	})
 
 	t.Run("missing Storage is read once and the failure kept", func(t *testing.T) {
@@ -381,15 +394,6 @@ func TestAccessFencedLookupsUnchanged(t *testing.T) {
 	ctx := context.Background()
 	access := accessStubComputeAccess("unmounted")
 
-	t.Run("getFencedComputes skips a compute under no Rabbit", func(t *testing.T) {
-		stub := newAccessStub()
-		fenced, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "ghost-1"},
-			[]dwsv1alpha7.ClientMount{accessStubLustreClientMount(access, "compute-1")}, newAccessSystemView(stub))
-		if len(fenced) != 0 || err != nil {
-			t.Fatalf("got (%v, %v), want (empty, nil)", fenced, err)
-		}
-	})
-
 	t.Run("getFencedComputes returns a fenced compute that has no ClientMount", func(t *testing.T) {
 		stub := newAccessStub()
 		stub.storages["rabbit-1"] = accessStubStorage("rabbit-1", map[string]dwsv1alpha7.ResourceStatus{"compute-2": dwsv1alpha7.FencedStatus})
@@ -400,19 +404,191 @@ func TestAccessFencedLookupsUnchanged(t *testing.T) {
 		}
 	})
 
-	t.Run("detectFencedComputes skips a compute under no Rabbit", func(t *testing.T) {
-		stub := newAccessStub()
-		if err := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "ghost-1"}, newAccessSystemView(stub)); err != nil {
-			t.Fatalf("got %v, want nil", err)
-		}
-	})
-
 	t.Run("detectFencedComputes reports a fenced compute", func(t *testing.T) {
 		stub := newAccessStub()
 		stub.storages["rabbit-2"] = accessStubStorage("rabbit-2", map[string]dwsv1alpha7.ResourceStatus{"compute-3": dwsv1alpha7.FencedStatus})
-		err := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, newAccessSystemView(stub))
-		if err == nil || err.Severity != dwsv1alpha7.SeverityFatal || !strings.Contains(err.Error(), "compute-3") {
-			t.Fatalf("got %v, want a fatal error naming compute-3", err)
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, newAccessSystemView(stub))
+		if fenceErr == nil || fenceErr.Severity != dwsv1alpha7.SeverityFatal || !strings.Contains(fenceErr.Error(), "compute-3") {
+			t.Fatalf("got %v, want a fatal error naming compute-3", fenceErr)
+		}
+		if lookupErr != nil {
+			t.Fatalf("got lookup error %v, want nil", lookupErr)
+		}
+	})
+
+	t.Run("detectFencedComputes finds nothing wrong with healthy computes", func(t *testing.T) {
+		stub := newAccessStub()
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, newAccessSystemView(stub))
+		if fenceErr != nil || lookupErr != nil {
+			t.Fatalf("got (%v, %v), want (nil, nil)", fenceErr, lookupErr)
+		}
+	})
+}
+
+func TestAccessLookupFailureError(t *testing.T) {
+	if err := lookupFailureError(nil, nil); err != nil {
+		t.Fatalf("got %v, want nil", err)
+	}
+
+	requireMajorDebugMessage(t, lookupFailureError([]string{"ghost-2", "ghost-1"}, nil),
+		"Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration")
+
+	requireMajorDebugMessage(t, lookupFailureError(nil, []string{"compute-1"}),
+		"Node: compute-1: could not get the Storage for the compute's Rabbit")
+
+	requireMajorDebugMessage(t, lookupFailureError([]string{"ghost-1"}, []string{"compute-1"}),
+		"Node: ghost-1: compute is not listed in SystemConfiguration; Node: compute-1: could not get the Storage for the compute's Rabbit")
+}
+
+// The workflow shows only the user message, so an error without one reaches the user empty.
+func TestAccessLookupFailureReachesWorkflowMessage(t *testing.T) {
+	ctx := context.Background()
+	access := accessStubComputeAccess("mounted")
+
+	workflowMessage := func(lookupErr *dwsv1alpha7.ResourceErrorInfo) string {
+		driverStatus := &dwsv1alpha7.WorkflowDriverStatus{}
+		handleWorkflowError(lookupErr, driverStatus)
+		if driverStatus.Status != dwsv1alpha7.StatusTransientCondition {
+			t.Fatalf("got workflow status %q, want TransientCondition", driverStatus.Status)
+		}
+		return driverStatus.Message
+	}
+
+	t.Run("compute in neither list", func(t *testing.T) {
+		stub := newAccessStub()
+		_, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "ghost-1"}, newAccessSystemView(stub))
+		want := "Internal error: Node: ghost-1: compute is not listed in SystemConfiguration"
+		if got := workflowMessage(lookupErr); got != want {
+			t.Fatalf("got workflow message %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no SystemConfiguration", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemConfiguration = nil
+		_, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1"}, newAccessSystemView(stub))
+		want := "Internal error: unable to read the SystemConfiguration to check the compute nodes"
+		if got := workflowMessage(lookupErr); got != want {
+			t.Fatalf("got workflow message %q, want %q", got, want)
+		}
+	})
+}
+
+func TestAccessGetFencedComputesReportsFailedLookups(t *testing.T) {
+	ctx := context.Background()
+	access := accessStubComputeAccess("unmounted")
+	present := []dwsv1alpha7.ClientMount{accessStubLustreClientMount(access, "compute-1")}
+
+	t.Run("computes in neither list", func(t *testing.T) {
+		stub := newAccessStub()
+		_, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "ghost-1", "ghost-2"}, present, newAccessSystemView(stub))
+		requireMajorDebugMessage(t, err, "Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration")
+	})
+
+	t.Run("Rabbit's Storage missing", func(t *testing.T) {
+		stub := newAccessStub()
+		delete(stub.storages, "rabbit-2")
+		_, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, present, newAccessSystemView(stub))
+		requireMajorDebugMessage(t, err, "Node: compute-3: could not get the Storage for the compute's Rabbit")
+	})
+
+	t.Run("no SystemConfiguration", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemConfiguration = nil
+		_, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "compute-2"}, present, newAccessSystemView(stub))
+		requireMajorError(t, err, "could not get SystemConfiguration")
+	})
+
+	t.Run("a fenced compute is still returned beside an external one", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.storages["rabbit-1"] = accessStubStorage("rabbit-1", map[string]dwsv1alpha7.ResourceStatus{"compute-2": dwsv1alpha7.FencedStatus})
+		fenced, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "compute-2", "external-1"}, present, newAccessSystemView(stub))
+		if len(fenced) != 1 || fenced[0] != "compute-2" || err != nil {
+			t.Fatalf("got (%v, %v), want ([compute-2], nil)", fenced, err)
+		}
+	})
+}
+
+func TestAccessUnmountReportsFencedLookupFailure(t *testing.T) {
+	stub := newAccessStub()
+	access := accessStubComputeAccess("unmounted")
+	stub.clientMounts = []dwsv1alpha7.ClientMount{accessStubFinishedClientMount(access, "compute-1")}
+
+	ready, err := accessStubReconciler(stub).getClientMountStatus(context.Background(), access, []string{"compute-1", "ghost-1"}, newAccessSystemView(stub))
+	if ready {
+		t.Fatal("got ready, want not ready")
+	}
+	requireMajorDebugMessage(t, err, "Node: ghost-1: compute is not listed in SystemConfiguration")
+}
+
+func TestAccessUnmountReportsOfflineCheckFailure(t *testing.T) {
+	stub := newAccessStub()
+	access := accessStubComputeAccess("unmounted")
+	nodes := []string{"compute-1", "ghost-1"}
+	for _, node := range nodes {
+		stub.clientMounts = append(stub.clientMounts, accessStubFinishedClientMount(access, node))
+	}
+
+	ready, err := accessStubReconciler(stub).getClientMountStatus(context.Background(), access, nodes, newAccessSystemView(stub))
+	if ready {
+		t.Fatal("got ready, want not ready")
+	}
+	requireMajorDebugMessage(t, err, "could not find compute in SystemConfiguration: ghost-1")
+}
+
+func TestAccessDetectFencedComputesReportsFailedLookups(t *testing.T) {
+	ctx := context.Background()
+	access := accessStubComputeAccess("mounted")
+
+	t.Run("a fenced compute and one in neither list", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.storages["rabbit-2"] = accessStubStorage("rabbit-2", map[string]dwsv1alpha7.ResourceStatus{"compute-3": dwsv1alpha7.FencedStatus})
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-3", "ghost-1"}, newAccessSystemView(stub))
+		if fenceErr == nil || fenceErr.Severity != dwsv1alpha7.SeverityFatal || !strings.Contains(fenceErr.Error(), "compute-3") {
+			t.Fatalf("got %v, want a fatal error naming compute-3", fenceErr)
+		}
+		requireMajorDebugMessage(t, lookupErr, "Node: ghost-1: compute is not listed in SystemConfiguration")
+	})
+
+	t.Run("computes in neither list", func(t *testing.T) {
+		stub := newAccessStub()
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "ghost-2", "ghost-1"}, newAccessSystemView(stub))
+		if fenceErr != nil {
+			t.Fatalf("got fence error %v, want nil", fenceErr)
+		}
+		requireMajorDebugMessage(t, lookupErr, "Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration")
+	})
+
+	t.Run("Rabbit's Storage missing", func(t *testing.T) {
+		stub := newAccessStub()
+		delete(stub.storages, "rabbit-1")
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1", "compute-2", "compute-3"}, newAccessSystemView(stub))
+		if fenceErr != nil {
+			t.Fatalf("got fence error %v, want nil", fenceErr)
+		}
+		requireMajorDebugMessage(t, lookupErr, "Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit")
+	})
+
+	t.Run("no SystemConfiguration", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemConfiguration = nil
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, access, []string{"compute-1"}, newAccessSystemView(stub))
+		if fenceErr != nil {
+			t.Fatalf("got fence error %v, want nil", fenceErr)
+		}
+		if lookupErr == nil {
+			t.Fatal("got no lookup error, want one")
+		}
+		requireMajorError(t, lookupErr, "could not get SystemConfiguration")
+	})
+
+	t.Run("servers access", func(t *testing.T) {
+		serversAccess := accessStubComputeAccess("mounted")
+		serversAccess.Spec.ClientReference = corev1.ObjectReference{}
+		stub := newAccessStub()
+		fenceErr, lookupErr := accessStubReconciler(stub).detectFencedComputes(ctx, serversAccess, []string{"ghost-1"}, newAccessSystemView(stub))
+		if fenceErr != nil || lookupErr != nil {
+			t.Fatalf("got (%v, %v), want (nil, nil)", fenceErr, lookupErr)
 		}
 	})
 }
@@ -488,8 +664,143 @@ func TestAccessFencedChecksSkipExternalCompute(t *testing.T) {
 	t.Run("detectFencedComputes", func(t *testing.T) {
 		stub := newAccessStub()
 		reconciler, lines := accessStubLoggingReconciler(stub)
-		if err := reconciler.detectFencedComputes(ctx, access, clientList, newAccessSystemView(stub)); err != nil || len(*lines) != 0 {
-			t.Fatalf("got %v and log %v, want nil and no log", err, *lines)
+		fenceErr, lookupErr := reconciler.detectFencedComputes(ctx, access, clientList, newAccessSystemView(stub))
+		if fenceErr != nil || lookupErr != nil || len(*lines) != 0 {
+			t.Fatalf("got (%v, %v) and log %v, want (nil, nil) and no log", fenceErr, lookupErr, *lines)
+		}
+	})
+}
+
+// accessStubUnclaimedClientMount has no finalizer and was created age before now.
+func accessStubUnclaimedClientMount(access *nnfv1alpha11.NnfAccess, node string, now time.Time, age time.Duration) dwsv1alpha7.ClientMount {
+	clientMount := accessStubLustreClientMount(access, node)
+	clientMount.CreationTimestamp = metav1.NewTime(now.Add(-age))
+	return clientMount
+}
+
+func requireMajorDebugMessage(t *testing.T, err error, want string) {
+	t.Helper()
+	info, ok := err.(*dwsv1alpha7.ResourceErrorInfo)
+	if !ok {
+		t.Fatalf("got error %v of type %T, want *ResourceErrorInfo", err, err)
+	}
+	if info.DebugMessage != want {
+		t.Fatalf("got message %q, want %q", info.DebugMessage, want)
+	}
+	if info.Severity != dwsv1alpha7.SeverityMajor {
+		t.Fatalf("got severity %q, want Major", info.Severity)
+	}
+}
+
+func TestAccessUnclaimedPastTimeout(t *testing.T) {
+	now := time.Now()
+	timeout := 300 * time.Second
+	access := accessStubComputeAccess("mounted")
+
+	claimed := accessStubFinishedClientMount(access, "compute-1")
+	claimed.CreationTimestamp = metav1.NewTime(now.Add(-400 * time.Second))
+	young := accessStubUnclaimedClientMount(access, "compute-2", now, 10*time.Second)
+	old := accessStubUnclaimedClientMount(access, "compute-3", now, 400*time.Second)
+	older := accessStubUnclaimedClientMount(access, "compute-4", now, 500*time.Second)
+
+	tests := []struct {
+		name         string
+		clientMounts []dwsv1alpha7.ClientMount
+		timedOut     string
+		waiting      bool
+	}{
+		{name: "claimed, young and old together", clientMounts: []dwsv1alpha7.ClientMount{claimed, young, old}, timedOut: "compute-3", waiting: true},
+		{name: "all claimed", clientMounts: []dwsv1alpha7.ClientMount{claimed}},
+		{name: "only young", clientMounts: []dwsv1alpha7.ClientMount{young}, waiting: true},
+		{name: "two past the timeout", clientMounts: []dwsv1alpha7.ClientMount{old, claimed, older}, timedOut: "compute-3 compute-4"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			timedOut, waiting := unclaimedPastTimeout(tc.clientMounts, timeout, now)
+			if strings.Join(timedOut, " ") != tc.timedOut || waiting != tc.waiting {
+				t.Fatalf("got (%v, %v), want ([%s], %v)", timedOut, waiting, tc.timedOut, tc.waiting)
+			}
+		})
+	}
+}
+
+func TestAccessNodesForError(t *testing.T) {
+	tests := []struct {
+		names []string
+		want  string
+	}{
+		{names: []string{"compute-1"}, want: "Node: compute-1"},
+		{names: []string{"compute-3", "compute-1", "compute-2"}, want: "Nodes: compute-[1-3] (3)"},
+		{names: []string{"ghost-1", "ghost-1"}, want: "Node: ghost-1"},
+		{names: []string{"ghost-2", "", "ghost-1", "ghost-2"}, want: "Nodes: ghost-[1-2] (2)"},
+	}
+
+	for _, tc := range tests {
+		if got := nodesForError(tc.names); got != tc.want {
+			t.Errorf("nodesForError(%q): got %q, want %q", tc.names, got, tc.want)
+		}
+	}
+}
+
+func TestAccessPassError(t *testing.T) {
+	fenceErr := dwsv1alpha7.NewResourceError("fenced").WithFatal()
+	stateErr := dwsv1alpha7.NewResourceError("mount failed")
+	lookupErr := dwsv1alpha7.NewResourceError("lookup failed").WithMajor()
+
+	tests := []struct {
+		name      string
+		fenceErr  *dwsv1alpha7.ResourceErrorInfo
+		stateErr  error
+		lookupErr *dwsv1alpha7.ResourceErrorInfo
+		want      error
+	}{
+		{name: "a fenced compute comes first", fenceErr: fenceErr, stateErr: stateErr, lookupErr: lookupErr, want: fenceErr},
+		{name: "then the mount or unmount failure", stateErr: stateErr, lookupErr: lookupErr, want: stateErr},
+		{name: "then a failed lookup", lookupErr: lookupErr, want: lookupErr},
+		{name: "nothing wrong", want: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := passError(tc.fenceErr, tc.stateErr, tc.lookupErr); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAccessReportsEveryUnclaimedNode(t *testing.T) {
+	t.Setenv("NNF_CHILD_RESOURCE_TIMEOUT_SECONDS", "1")
+	ctx := context.Background()
+	now := time.Now()
+	access := accessStubComputeAccess("mounted")
+
+	status := func(nodes []string, age time.Duration) (bool, error) {
+		stub := newAccessStub()
+		for _, node := range nodes {
+			stub.clientMounts = append(stub.clientMounts, accessStubUnclaimedClientMount(access, node, now, age))
+		}
+		return accessStubReconciler(stub).getClientMountStatus(ctx, access, nodes, newAccessSystemView(stub))
+	}
+
+	t.Run("three nodes past the timeout", func(t *testing.T) {
+		ready, err := status([]string{"compute-1", "compute-2", "compute-3"}, 10*time.Second)
+		if ready {
+			t.Fatal("got ready, want not ready")
+		}
+		requireMajorDebugMessage(t, err, "Nodes: compute-[1-3] (3): ClientMount has not been reconciled after 1 seconds")
+	})
+
+	t.Run("one node past the timeout keeps today's text", func(t *testing.T) {
+		_, err := status([]string{"compute-1"}, 10*time.Second)
+		requireMajorDebugMessage(t, err, "Node: compute-1: ClientMount has not been reconciled after 1 seconds")
+	})
+
+	t.Run("unclaimed but inside the timeout keeps waiting", func(t *testing.T) {
+		ready, err := status([]string{"compute-1", "compute-2"}, 0)
+		if ready || err != nil {
+			t.Fatalf("got (%v, %v), want (false, nil)", ready, err)
 		}
 	})
 }
