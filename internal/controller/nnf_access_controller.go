@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -66,6 +67,9 @@ const (
 	// NnfAccessAnnotation is an annotation applied to the NnfStorage object used to
 	// prevent multiple accesses to a non-clustered file system
 	NnfAccessAnnotation = "nnf.cray.hpe.com/access"
+
+	// maxFoldedRanges bounds the node list in an error, so it stays small for a job of any size
+	maxFoldedRanges = 64
 )
 
 //+kubebuilder:rbac:groups=nnf.cray.hpe.com,resources=nnfaccesses,verbs=get;list;watch;create;update;patch;delete
@@ -95,6 +99,8 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	statusUpdater := updater.NewStatusUpdater[*nnfv1alpha11.NnfAccessStatus](access)
 	defer func() { err = statusUpdater.CloseWithStatusUpdate(ctx, r.Client.Status(), err) }()
 	defer func() { access.Status.SetResourceErrorAndLog(err, log) }()
+
+	view := newAccessSystemView(r.Client)
 
 	// Reset the status block if the desired state has changed. This runs before any lookup
 	// that can fail, so an error the controller records from its own lookups belongs to the
@@ -137,7 +143,7 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 
 		if !deleteStatus.Complete() {
-			err := r.removeOfflineClientMounts(ctx, access)
+			err := r.removeOfflineClientMounts(ctx, access, view)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
@@ -183,20 +189,20 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var result *ctrl.Result = nil
 
 	if access.Status.State == "mounted" {
-		result, err = r.mount(ctx, access, clientList, storageMapping)
+		result, err = r.mount(ctx, access, clientList, storageMapping, view)
+		if err != nil {
+			err = dwsv1alpha7.NewResourceError("").WithError(err).WithUserMessage("unable to mount file system on client nodes")
+		}
 
 		// Check for fenced computes after every mount attempt. Fence errors
 		// take priority over any transient mount error so that flux can stop
 		// waiting and kill the job.
-		if fenceErr := r.detectFencedComputes(ctx, access, clientList); fenceErr != nil {
-			return ctrl.Result{}, fenceErr
-		}
-
-		if err != nil {
-			return ctrl.Result{}, dwsv1alpha7.NewResourceError("").WithError(err).WithUserMessage("unable to mount file system on client nodes")
+		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
+		if passErr := passError(fenceErr, err, lookupErr); passErr != nil {
+			return ctrl.Result{}, passErr
 		}
 	} else {
-		result, err = r.unmount(ctx, access, clientList, storageMapping)
+		result, err = r.unmount(ctx, access, clientList, storageMapping, view)
 		if err != nil {
 			return ctrl.Result{}, dwsv1alpha7.NewResourceError("").WithError(err).WithUserMessage("unable to unmount file system from client nodes")
 		}
@@ -209,8 +215,9 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// After unmount completes, check for fenced computes. Unmount errors
 	// from non-fenced nodes have already been returned above.
 	if access.Status.State == "unmounted" {
-		if fenceErr := r.detectFencedComputes(ctx, access, clientList); fenceErr != nil {
-			return ctrl.Result{}, fenceErr
+		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
+		if passErr := passError(fenceErr, nil, lookupErr); passErr != nil {
+			return ctrl.Result{}, passErr
 		}
 	}
 
@@ -224,7 +231,25 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return ctrl.Result{}, nil
 }
 
-func (r *NnfAccessReconciler) mount(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, storageMapping map[string][]dwsv1alpha7.ClientMountInfo) (*ctrl.Result, error) {
+// passError picks what one pass reports: a fenced compute first, then the mount or unmount
+// failure, then a compute that could not be checked for fencing.
+func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr error, lookupErr *dwsv1alpha7.ResourceErrorInfo) error {
+	if fenceErr != nil {
+		return fenceErr
+	}
+
+	if stateErr != nil {
+		return stateErr
+	}
+
+	if lookupErr != nil {
+		return lookupErr
+	}
+
+	return nil
+}
+
+func (r *NnfAccessReconciler) mount(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, storageMapping map[string][]dwsv1alpha7.ClientMountInfo, view *accessSystemView) (*ctrl.Result, error) {
 	// Lock the NnfStorage by adding an annotation with the name/namespace for this
 	// NnfAccess. This is used for non-clustered file systems that can only be mounted
 	// from a single host.
@@ -271,7 +296,7 @@ func (r *NnfAccessReconciler) mount(ctx context.Context, access *nnfv1alpha11.Nn
 	}
 
 	// Aggregate the status from all the ClientMount resources
-	ready, err = r.getClientMountStatus(ctx, access, clientList)
+	ready, err = r.getClientMountStatus(ctx, access, clientList, view)
 	if err != nil {
 		return nil, dwsv1alpha7.NewResourceError("unable to check ClientMount status").WithError(err)
 	}
@@ -284,7 +309,7 @@ func (r *NnfAccessReconciler) mount(ctx context.Context, access *nnfv1alpha11.Nn
 	return nil, nil
 }
 
-func (r *NnfAccessReconciler) unmount(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, storageMapping map[string][]dwsv1alpha7.ClientMountInfo) (*ctrl.Result, error) {
+func (r *NnfAccessReconciler) unmount(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, storageMapping map[string][]dwsv1alpha7.ClientMountInfo, view *accessSystemView) (*ctrl.Result, error) {
 	// Update client mounts to trigger unmount operation
 	err := r.manageClientMounts(ctx, access, storageMapping)
 	if err != nil {
@@ -292,7 +317,7 @@ func (r *NnfAccessReconciler) unmount(ctx context.Context, access *nnfv1alpha11.
 	}
 
 	// Aggregate the status from all the ClientMount resources
-	ready, err := r.getClientMountStatus(ctx, access, clientList)
+	ready, err := r.getClientMountStatus(ctx, access, clientList, view)
 	if err != nil {
 		return nil, dwsv1alpha7.NewResourceError("unable to get ClientMount status").WithError(err)
 	}
@@ -1163,7 +1188,7 @@ func (r *NnfAccessReconciler) manageClientMounts(ctx context.Context, access *nn
 }
 
 // getClientMountStatus aggregates the status from all the ClientMount resources.
-func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string) (bool, error) {
+func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, view *accessSystemView) (bool, error) {
 	log := r.Log.WithValues("NnfAccess", client.ObjectKeyFromObject(access))
 
 	if !access.Spec.MakeClientMounts {
@@ -1202,7 +1227,7 @@ func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *
 	offlineNodes := []string{}
 	if access.Spec.DesiredState == "unmounted" {
 		var err error
-		pendingClientMounts, fencedNodes, offlineNodes, err = r.dropOfflineClientMounts(ctx, access, clientMounts)
+		pendingClientMounts, fencedNodes, offlineNodes, err = r.dropOfflineClientMounts(ctx, access, clientMounts, view)
 		if err != nil {
 			return false, err
 		}
@@ -1224,16 +1249,12 @@ func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *
 			childTimeout = 300
 		}
 
-		for _, clientMount := range pendingClientMounts {
-			// check if the finalizer has been added by the controller on the Rabbit
-			if len(clientMount.GetFinalizers()) > 0 {
-				continue
-			}
+		timedOut, waiting := unclaimedPastTimeout(pendingClientMounts, time.Duration(childTimeout)*time.Second, time.Now())
+		if len(timedOut) > 0 {
+			return false, dwsv1alpha7.NewResourceError("%s: ClientMount has not been reconciled after %d seconds", nodesForError(timedOut), childTimeout).WithMajor()
+		}
 
-			if clientMount.GetCreationTimestamp().Add(time.Duration(time.Duration(childTimeout) * time.Second)).Before(time.Now()) {
-				return false, dwsv1alpha7.NewResourceError("Node: %s: ClientMount has not been reconciled after %d seconds", clientMount.GetNamespace(), childTimeout).WithMajor()
-			}
-
+		if waiting {
 			return false, nil
 		}
 	}
@@ -1286,9 +1307,9 @@ func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *
 			// During unmount, if all missing ClientMounts are from fenced computes, proceed.
 			// Reconcile will detect the fenced computes and report the error after unmount.
 			if access.Spec.DesiredState == "unmounted" {
-				fencedComputes, err := r.getFencedComputes(ctx, access, clientList, clientMounts)
+				fencedComputes, err := r.getFencedComputes(ctx, access, clientList, clientMounts, view)
 				if err != nil {
-					log.Error(err, "failed to check for fenced computes")
+					return false, err
 				} else if len(fencedComputes) > 0 && len(fencedComputes) == len(clientList)-len(clientMounts) {
 					log.Info("all missing ClientMounts are from fenced computes, proceeding with unmount", "fencedComputes", fencedComputes)
 					return true, nil
@@ -1302,6 +1323,45 @@ func (r *NnfAccessReconciler) getClientMountStatus(ctx context.Context, access *
 
 func clientMountName(access *nnfv1alpha11.NnfAccess) string {
 	return access.Namespace + "-" + access.Name
+}
+
+// timedOut holds the nodes whose ClientMount has no finalizer and is older than timeout.
+// waiting is true when any other ClientMount still has no finalizer.
+func unclaimedPastTimeout(clientMounts []dwsv1alpha7.ClientMount, timeout time.Duration, now time.Time) (timedOut []string, waiting bool) {
+	for _, clientMount := range clientMounts {
+		// check if the finalizer has been added by the controller on the Rabbit
+		if len(clientMount.GetFinalizers()) > 0 {
+			continue
+		}
+
+		if clientMount.GetCreationTimestamp().Add(timeout).Before(now) {
+			timedOut = append(timedOut, clientMount.GetNamespace())
+		} else {
+			waiting = true
+		}
+	}
+
+	return timedOut, waiting
+}
+
+// nodesForError keeps the single-node form that existing errors use.
+func nodesForError(names []string) string {
+	// A Computes resource can list a name twice.
+	unique := []string{}
+	seen := map[string]struct{}{}
+	for _, name := range names {
+		if _, duplicate := seen[name]; duplicate || name == "" {
+			continue
+		}
+		seen[name] = struct{}{}
+		unique = append(unique, name)
+	}
+
+	if len(unique) == 1 {
+		return "Node: " + unique[0]
+	}
+
+	return fmt.Sprintf("Nodes: %s (%d)", helpers.FoldHostnames(unique, maxFoldedRanges), len(unique))
 }
 
 // clientMountAtState reports whether clientmountd has acknowledged the given desiredState on
@@ -1326,12 +1386,12 @@ func clientMountAtState(clientMount *dwsv1alpha7.ClientMount, state string) bool
 // Any error a dropped ClientMount carries is dropped with it. The file system won't be remounted
 // if the compute comes back since spec.desiredState is "unmounted". Reconcile detects fenced
 // computes and reports the error after unmount completes.
-func (r *NnfAccessReconciler) dropOfflineClientMounts(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientMounts []dwsv1alpha7.ClientMount) ([]dwsv1alpha7.ClientMount, []string, []string, error) {
+func (r *NnfAccessReconciler) dropOfflineClientMounts(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientMounts []dwsv1alpha7.ClientMount, view *accessSystemView) ([]dwsv1alpha7.ClientMount, []string, []string, error) {
 	pending := []dwsv1alpha7.ClientMount{}
 	fencedNodes := []string{}
 	offlineNodes := []string{}
 	for _, clientMount := range clientMounts {
-		offline, fenced, err := r.checkOfflineOrFencedCompute(ctx, access, &clientMount)
+		offline, fenced, err := r.checkOfflineOrFencedCompute(ctx, access, &clientMount, view)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1354,7 +1414,7 @@ func (r *NnfAccessReconciler) dropOfflineClientMounts(ctx context.Context, acces
 
 // removeOfflineClientMounts deletes the NnfClientMount finalizer from any ClientMounts that
 // have a Compute node marked as "Offline" in the Storage resource
-func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess) error {
+func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess, view *accessSystemView) error {
 	log := r.Log.WithValues("NnfAccess", client.ObjectKeyFromObject(nnfAccess))
 
 	if !nnfAccess.Spec.MakeClientMounts {
@@ -1391,7 +1451,7 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 	// For each ClientMount, check whether the Compute node is marked as "Offline". If it is,
 	// remove the NnfClientMount finalizer and update the resource
 	for _, clientMount := range clientMountList.Items {
-		offline, _, err := r.checkOfflineOrFencedCompute(ctx, nnfAccess, &clientMount)
+		offline, _, err := r.checkOfflineOrFencedCompute(ctx, nnfAccess, &clientMount, view)
 		if err != nil {
 			return err
 		}
@@ -1419,7 +1479,7 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 // It also checks the SystemStatus resource to see if the compute node is marked as Disabled.
 // Returns (offline, fenced, error) where offline indicates the node is offline/disabled/fenced,
 // and fenced specifically indicates a STONITH fence event occurred.
-func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess, clientMount *dwsv1alpha7.ClientMount) (bool, bool, error) {
+func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (bool, bool, error) {
 	if nnfAccess.Spec.ClientReference == (corev1.ObjectReference{}) {
 		return false, false, nil
 	}
@@ -1427,55 +1487,38 @@ func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, n
 	computeName := clientMount.GetNamespace()
 
 	// Find the name of the Rabbit attached to the compute node
-	rabbitName, err := r.getRabbitFromClientMount(ctx, clientMount)
+	rabbitName, external, err := r.getRabbitFromClientMount(ctx, clientMount, view)
 	if err != nil {
 		return false, false, err
 	}
 
-	// Get the Storage resource for the Rabbit
-	// The Storage controller syncs compute node status from NnfNode.Status.Servers to Storage.Status.Access.Computes
-	// This includes marking fenced compute nodes
-	storage := &dwsv1alpha7.Storage{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      rabbitName,
-			Namespace: "default",
-		},
-	}
+	// An external compute has no Rabbit, so there is no Storage that describes it.
+	if !external {
+		// Get the Storage resource for the Rabbit
+		// The Storage controller syncs compute node status from NnfNode.Status.Servers to Storage.Status.Access.Computes
+		// This includes marking fenced compute nodes
+		storage, err := view.storageForRabbit(ctx, rabbitName)
+		if err != nil {
+			return false, false, dwsv1alpha7.NewResourceError("could not get Storage %v", types.NamespacedName{Name: rabbitName, Namespace: corev1.NamespaceDefault}).WithError(err).WithMajor()
+		}
 
-	if err := r.Get(ctx, client.ObjectKeyFromObject(storage), storage); err != nil {
-		return false, false, dwsv1alpha7.NewResourceError("could not get Storage %v", client.ObjectKeyFromObject(storage)).WithError(err).WithMajor()
-	}
-
-	// Check the status of the compute node in the Storage resource to determine if it's offline or fenced
-	for _, compute := range storage.Status.Access.Computes {
-		if compute.Name == computeName {
-			if compute.Status == dwsv1alpha7.FencedStatus {
-				return true, true, nil // offline=true, fenced=true
+		// Check the status of the compute node in the Storage resource to determine if it's offline or fenced
+		for _, compute := range storage.Status.Access.Computes {
+			if compute.Name == computeName {
+				if compute.Status == dwsv1alpha7.FencedStatus {
+					return true, true, nil // offline=true, fenced=true
+				}
+				if compute.Status == dwsv1alpha7.OfflineStatus {
+					return true, false, nil // offline=true, fenced=false
+				}
+				break
 			}
-			if compute.Status == dwsv1alpha7.OfflineStatus {
-				return true, false, nil // offline=true, fenced=false
-			}
-			break
 		}
 	}
 
-	systemStatus := &dwsv1alpha7.SystemStatus{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "default",
-			Namespace: corev1.NamespaceDefault,
-		},
-	}
-
-	if err := r.Get(ctx, client.ObjectKeyFromObject(systemStatus), systemStatus); err != nil {
-		// Don't rely on the SystemStatus existing. If it's not there, just return that the compute node
-		// isn't offline
-		return false, false, nil
-	}
-
-	if status, found := systemStatus.Data.Nodes[computeName]; found {
-		if status == dwsv1alpha7.SystemNodeStatusDisabled {
-			return true, false, nil // offline=true (disabled), fenced=false
-		}
+	// Don't rely on the SystemStatus existing. If it's not there, the compute node isn't offline
+	if view.computeDisabled(ctx, computeName) {
+		return true, false, nil // offline=true (disabled), fenced=false
 	}
 
 	return false, false, nil
@@ -1483,7 +1526,7 @@ func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, n
 
 // getFencedComputes returns a list of compute nodes that are fenced (i.e., don't have ClientMounts created).
 // It compares the expected client list with the actual ClientMounts and checks if missing clients are fenced.
-func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, clientMounts []dwsv1alpha7.ClientMount) ([]string, error) {
+func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, clientMounts []dwsv1alpha7.ClientMount, view *accessSystemView) ([]string, error) {
 	// Only check for computes NnfAccess (not servers)
 	if access.Spec.ClientReference == (corev1.ObjectReference{}) {
 		return nil, nil
@@ -1509,23 +1552,25 @@ func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnf
 
 	// For each missing client, check if it's fenced by looking at the Storage resource
 	fencedComputes := []string{}
+	notListed := []string{}
+	storageUnreadable := []string{}
 	for _, computeName := range missingClients {
-		// Find the Rabbit for this compute
-		rabbitName, err := helpers.GetRabbitFromCompute(ctx, r.Client, computeName)
+		rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
 		if err != nil {
-			// If we can't find the Rabbit, skip this compute
+			return nil, err
+		}
+
+		if !found {
+			// An external compute has no Rabbit, so it cannot be fenced.
+			if external, _ := view.isExternalCompute(ctx, computeName); !external {
+				notListed = append(notListed, computeName)
+			}
 			continue
 		}
 
-		// Get the Storage resource for the Rabbit
-		storage := &dwsv1alpha7.Storage{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      rabbitName,
-				Namespace: "default",
-			},
-		}
-
-		if err := r.Get(ctx, client.ObjectKeyFromObject(storage), storage); err != nil {
+		storage, err := view.storageForRabbit(ctx, rabbitName)
+		if err != nil {
+			storageUnreadable = append(storageUnreadable, computeName)
 			continue
 		}
 
@@ -1540,38 +1585,73 @@ func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnf
 		}
 	}
 
+	// A compute that could not be checked would leave the caller waiting on it forever.
+	if lookupErr := lookupFailureError(notListed, storageUnreadable); lookupErr != nil {
+		return nil, lookupErr
+	}
+
 	return fencedComputes, nil
+}
+
+// lookupFailureError names the computes that could not be checked for fencing, or returns nil.
+func lookupFailureError(notListed []string, storageUnreadable []string) *dwsv1alpha7.ResourceErrorInfo {
+	messages := []string{}
+	if len(notListed) > 0 {
+		messages = append(messages, nodesForError(notListed)+": compute is not listed in SystemConfiguration")
+	}
+
+	if len(storageUnreadable) > 0 {
+		messages = append(messages, nodesForError(storageUnreadable)+": could not get the Storage for the compute's Rabbit")
+	}
+
+	if len(messages) == 0 {
+		return nil
+	}
+
+	// The workflow shows only the user message, so it has to name the computes too.
+	message := strings.Join(messages, "; ")
+
+	return dwsv1alpha7.NewResourceError("%s", message).WithUserMessage("%s", message).WithMajor()
 }
 
 // detectFencedComputes checks if any computes associated with this access have been fenced.
 // Unlike getFencedComputes (which only checks missing ClientMounts), this checks ALL computes
 // in the client list against the Storage resource. This is used after unmount completes to
-// record a fence error on the workflow.
-func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string) *dwsv1alpha7.ResourceErrorInfo {
-	log := r.Log.WithValues("NnfAccess", client.ObjectKeyFromObject(access))
-
+// record a fence error on the workflow. lookupErr names the computes that could not be checked.
+func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, view *accessSystemView) (fenceErr *dwsv1alpha7.ResourceErrorInfo, lookupErr *dwsv1alpha7.ResourceErrorInfo) {
 	// Only check for compute NnfAccess (not servers)
 	if access.Spec.ClientReference == (corev1.ObjectReference{}) {
-		return nil
+		return nil, nil
 	}
+
+	notListed := []string{}
+	storageUnreadable := []string{}
 
 	// Group computes by Rabbit to minimize Storage lookups
 	rabbitComputes := make(map[string][]string)
 	for _, computeName := range clientList {
-		rabbitName, err := helpers.GetRabbitFromCompute(ctx, r.Client, computeName)
+		rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
 		if err != nil {
-			log.Error(err, "failed to get Rabbit from compute", "compute", computeName)
+			return nil, dwsv1alpha7.NewResourceError("could not find the Rabbits for the computes").WithError(err).WithMajor().
+				WithUserMessage("unable to read the SystemConfiguration to check the compute nodes")
+		}
+
+		if !found {
+			// An external compute has no Rabbit, so it cannot be fenced.
+			if external, _ := view.isExternalCompute(ctx, computeName); !external {
+				notListed = append(notListed, computeName)
+			}
 			continue
 		}
+
 		rabbitComputes[rabbitName] = append(rabbitComputes[rabbitName], computeName)
 	}
 
 	fencedComputes := []string{}
 	for rabbitName, computes := range rabbitComputes {
-		storage := &dwsv1alpha7.Storage{}
-		storageKey := types.NamespacedName{Name: rabbitName, Namespace: "default"}
-		if err := r.Get(ctx, storageKey, storage); err != nil {
-			log.Error(err, "failed to get Storage", "rabbit", rabbitName)
+		storage, err := view.storageForRabbit(ctx, rabbitName)
+		if err != nil {
+			storageUnreadable = append(storageUnreadable, computes...)
 			continue
 		}
 
@@ -1585,25 +1665,49 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 		}
 	}
 
+	lookupErr = lookupFailureError(notListed, storageUnreadable)
+
 	if len(fencedComputes) == 0 {
-		return nil
+		return nil, lookupErr
 	}
 
-	return dwsv1alpha7.NewResourceError("compute nodes have been fenced: %v", fencedComputes).
+	fenceErr = dwsv1alpha7.NewResourceError("compute nodes have been fenced: %v", fencedComputes).
 		WithFatal().
 		WithUserMessage("Workflow failed: compute nodes %v were fenced during the job", fencedComputes)
+
+	return fenceErr, lookupErr
 }
 
 // getRabbitFromClientMount finds the name of the Rabbit that is physically connected to the ClientMount's
-// compute node
-func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount) (string, error) {
+// compute node. external is true, with no Rabbit name, for an external compute.
+func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (rabbitName string, external bool, err error) {
 	// If the ClientMount has a block device reference that points to an NnNodeStorage, use the namespace of the NnfNodeStorage
 	// as the Rabbit name
 	if clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Kind == reflect.TypeOf(nnfv1alpha11.NnfNodeStorage{}).Name() {
-		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, nil
+		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, false, nil
 	}
 
-	return helpers.GetRabbitFromCompute(ctx, r.Client, clientMount.GetNamespace())
+	computeName := clientMount.GetNamespace()
+
+	rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
+	if err != nil {
+		return "", false, err
+	}
+
+	if found {
+		return rabbitName, false, nil
+	}
+
+	external, err = view.isExternalCompute(ctx, computeName)
+	if err != nil {
+		return "", false, err
+	}
+
+	if !external {
+		return "", false, errComputeNotListed(computeName)
+	}
+
+	return "", true, nil
 }
 
 // For rabbit mounts, use unique index mount directories that consist of <namespace>-<index>.  These
