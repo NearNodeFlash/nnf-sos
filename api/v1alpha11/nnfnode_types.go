@@ -57,7 +57,11 @@ type NnfNodeStatus struct {
 	// LNetNid is the LNet address for the NNF node
 	LNetNid string `json:"lnetNid,omitempty"`
 
-	Capacity          int64 `json:"capacity,omitempty"`
+	// Capacity is the number of unallocated storage bytes on this NNF node. It
+	// is not the total; the total is Capacity + CapacityAllocated.
+	Capacity int64 `json:"capacity,omitempty"`
+
+	// CapacityAllocated is the number of storage bytes allocated on this NNF node.
 	CapacityAllocated int64 `json:"capacityAllocated,omitempty"`
 
 	Servers []NnfServerStatus `json:"servers,omitempty"`
