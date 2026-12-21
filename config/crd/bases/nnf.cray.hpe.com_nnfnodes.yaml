@@ -239,9 +239,14 @@ spec:
             description: NnfNodeStatus defines the observed status of NNF Node
             properties:
               capacity:
+                description: |-
+                  Capacity is the number of unallocated storage bytes on this NNF node. It
+                  is not the total; the total is Capacity + CapacityAllocated.
                 format: int64
                 type: integer
               capacityAllocated:
+                description: CapacityAllocated is the number of storage bytes allocated
+                  on this NNF node.
                 format: int64
                 type: integer
               drives:
