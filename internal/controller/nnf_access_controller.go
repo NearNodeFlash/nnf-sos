@@ -1387,6 +1387,11 @@ func nodesForError(names []string) string {
 		unique = append(unique, name)
 	}
 
+	// Nothing stops a Computes resource from listing an empty name.
+	if len(unique) == 0 {
+		return "Node: (no name)"
+	}
+
 	if len(unique) == 1 {
 		return "Node: " + unique[0]
 	}

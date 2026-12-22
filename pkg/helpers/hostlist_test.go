@@ -44,6 +44,8 @@ func hostRange(prefix string, first int, count int, step int) []string {
 
 func TestFoldHostnames(t *testing.T) {
 	longDigits := "n1234567890123456789012345"
+	digits18 := "n1" + strings.Repeat("0", 16)
+	digits19 := "n1" + strings.Repeat("0", 17)
 
 	tests := []struct {
 		name      string
@@ -73,6 +75,12 @@ func TestFoldHostnames(t *testing.T) {
 		},
 		{name: "empty names are dropped", names: []string{"", "elcap1", ""}, want: "elcap1"},
 		{name: "a digit run too long to parse is left alone", names: []string{longDigits}, want: longDigits},
+		{name: "18 digits are folded", names: []string{digits18 + "1", digits18 + "2"}, want: digits18[:1] + "[" + digits18[1:] + "1-" + digits18[1:] + "2]"},
+		{name: "19 digits are left alone", names: []string{digits19 + "1", digits19 + "2"}, want: digits19 + "1," + digits19 + "2"},
+		{name: "names that are all digits", names: []string{"1001", "1002"}, want: "[1001-1002]"},
+		{name: "a name with no number comes before its numbered names", names: []string{"elcap1", "elcap"}, want: "elcap,elcap1"},
+		{name: "a negative cap is no cap", names: hostRange("elcap", 1001, 3, 2), maxRanges: -1, want: "elcap[1001,1003,1005]"},
+		{name: "a name with no number uses one range of the cap", names: []string{"admin", "b1"}, maxRanges: 1, want: "admin and 1 more"},
 		{name: "cap cuts the list", names: hostRange("elcap", 1001, 5, 2), maxRanges: 3, want: "elcap[1001,1003,1005] and 2 more"},
 		{name: "cap leaves one bare name", names: hostRange("elcap", 1001, 5, 2), maxRanges: 1, want: "elcap1001 and 4 more"},
 		{name: "cap stops before the next prefix", names: []string{"a1", "b1", "login"}, maxRanges: 1, want: "a1 and 2 more"},

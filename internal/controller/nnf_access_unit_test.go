@@ -251,14 +251,29 @@ func TestAccessSystemViewLookups(t *testing.T) {
 		}
 	})
 
+	t.Run("the first Rabbit to list a compute wins", func(t *testing.T) {
+		stub := newAccessStub()
+		stub.systemConfiguration.Spec.StorageNodes[1].ComputesAccess = append(stub.systemConfiguration.Spec.StorageNodes[1].ComputesAccess,
+			dwsv1alpha7.SystemConfigurationComputeNodeReference{Name: "compute-1", Index: 1})
+		rabbit, found, err := newAccessSystemView(stub).rabbitForCompute(ctx, "compute-1")
+		if rabbit != "rabbit-1" || !found || err != nil {
+			t.Fatalf("got (%q, %v, %v), want (rabbit-1, true, nil)", rabbit, found, err)
+		}
+	})
+
 	t.Run("no SystemConfiguration", func(t *testing.T) {
 		stub := newAccessStub()
 		stub.systemConfiguration = nil
-		_, _, err := newAccessSystemView(stub).rabbitForCompute(ctx, "compute-1")
+		view := newAccessSystemView(stub)
+		_, _, err := view.rabbitForCompute(ctx, "compute-1")
 		requireMajorError(t, err, "could not get SystemConfiguration")
 
-		_, err = newAccessSystemView(stub).isExternalCompute(ctx, "external-1")
+		_, err = view.isExternalCompute(ctx, "external-1")
 		requireMajorError(t, err, "could not get SystemConfiguration")
+
+		if stub.gets["SystemConfiguration"] != 1 {
+			t.Fatalf("SystemConfiguration was read %d times, want 1", stub.gets["SystemConfiguration"])
+		}
 	})
 
 	t.Run("external compute", func(t *testing.T) {
@@ -285,8 +300,13 @@ func TestAccessSystemViewLookups(t *testing.T) {
 	})
 
 	t.Run("no SystemStatus", func(t *testing.T) {
-		if newAccessSystemView(newAccessStub()).computeDisabled(ctx, "compute-1") {
+		stub := newAccessStub()
+		view := newAccessSystemView(stub)
+		if view.computeDisabled(ctx, "compute-1") || view.computeDisabled(ctx, "compute-2") {
 			t.Fatal("got disabled, want not disabled")
+		}
+		if stub.gets["SystemStatus"] != 1 {
+			t.Fatalf("SystemStatus was read %d times, want 1", stub.gets["SystemStatus"])
 		}
 	})
 
@@ -847,6 +867,7 @@ func TestAccessNodesForError(t *testing.T) {
 		{names: []string{"compute-3", "compute-1", "compute-2"}, want: "Nodes: compute-[1-3] (3)"},
 		{names: []string{"ghost-1", "ghost-1"}, want: "Node: ghost-1"},
 		{names: []string{"ghost-2", "", "ghost-1", "ghost-2"}, want: "Nodes: ghost-[1-2] (2)"},
+		{names: []string{"", ""}, want: "Node: (no name)"},
 	}
 
 	for _, tc := range tests {
