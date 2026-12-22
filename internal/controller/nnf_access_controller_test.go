@@ -50,6 +50,12 @@ const (
 	// is still waiting when the error has to be reported.
 	accessTestUnlistedCompute = "unlisted-nnf-access-test"
 
+	// In no list either, but its ClientMount is claimed, so the mount finishes.
+	accessTestUnlistedClaimedCompute = "compute-nnf-access-test-unlisted"
+
+	// In no list and without a namespace, which is how a compute nobody listed normally looks.
+	accessTestNoNamespaceCompute = "nonamespace-nnf-access-test"
+
 	// No reconciler in the suite acts on these namespaces, so their ClientMounts are never claimed.
 	accessTestUnclaimedCompute1 = "unclaimed-nnf-access-test-1"
 	accessTestUnclaimedCompute2 = "unclaimed-nnf-access-test-2"
@@ -70,7 +76,7 @@ var _ = Describe("Access Controller Test", func() {
 
 	BeforeEach(func() {
 		setup.Do(func() {
-			for _, nodeName := range append([]string{accessTestUnlistedCompute}, nodeNames...) {
+			for _, nodeName := range append([]string{accessTestUnlistedCompute, accessTestUnlistedClaimedCompute}, nodeNames...) {
 				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
 				Expect(k8sClient.Create(context.TODO(), ns)).To(Succeed(), "Create Namespace")
 			}
@@ -393,8 +399,76 @@ var _ = Describe("Access Controller Test", func() {
 				return access.Status.Error.DebugMessage
 			}).Should(ContainSubstring("Node: " + accessTestUnlistedCompute + ": compute is not listed in SystemConfiguration"))
 		})
+
+		It("Reports an unlisted compute that has no namespace", func() {
+			storage := lustreStorageForAccessTest("nnf-access-test-storage-lustre-nonamespace", nodeNames)
+			computes := createStorageAndComputes(storage, []string{accessTestAttachedCompute})
+			addCompute(computes, accessTestNoNamespaceCompute)
+			access := createComputeAccess(storage, storageProfile, computes)
+			defer deleteComputeAccess(access, computes, storage)
+
+			reportsUnlisted := func(g Gomega) {
+				g.Expect(k8sClient.Get(context.TODO(), client.ObjectKeyFromObject(access), access)).To(Succeed())
+				g.Expect(access.Status.Error).ToNot(BeNil())
+				g.Expect(access.Status.Error.UserMessage).To(ContainSubstring("Node: " + accessTestNoNamespaceCompute + ": compute is not listed in SystemConfiguration"))
+				g.Expect(access.Status.Error.Severity).To(Equal(dwsv1alpha7.SeverityMajor))
+				g.Expect(access.Status.Ready).To(BeFalse())
+			}
+			Eventually(reportsUnlisted).Should(Succeed())
+
+			// Creating its ClientMount fails on every pass, and that failure must not replace the report.
+			Consistently(reportsUnlisted, "3s", "100ms").Should(Succeed())
+		})
+
+		It("Stops reporting Ready when an unlisted compute is added", func() {
+			storage := lustreStorageForAccessTest("nnf-access-test-storage-lustre-added", nodeNames)
+			computes := createStorageAndComputes(storage, []string{accessTestAttachedCompute})
+			shareOwner(computes, storage.Name)
+			access := createComputeAccess(storage, storageProfile, computes)
+			shareOwner(access, storage.Name)
+			defer deleteComputeAccess(access, computes, storage)
+
+			Eventually(func(g Gomega) bool {
+				g.Expect(k8sClient.Get(context.TODO(), client.ObjectKeyFromObject(access), access)).To(Succeed())
+				return access.Status.Ready && access.Status.State == "mounted"
+			}).Should(BeTrue())
+
+			addCompute(computes, accessTestUnlistedClaimedCompute)
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(context.TODO(), client.ObjectKeyFromObject(access), access)).To(Succeed())
+				g.Expect(access.Status.Error).ToNot(BeNil())
+				g.Expect(access.Status.Error.UserMessage).To(ContainSubstring(accessTestUnlistedClaimedCompute))
+				g.Expect(access.Status.Ready).To(BeFalse())
+			}).Should(Succeed())
+		})
 	})
 })
+
+// addCompute adds a compute to a Computes resource that already exists.
+func addCompute(computes *dwsv1alpha7.Computes, computeName string) {
+	Eventually(func(g Gomega) error {
+		g.Expect(k8sClient.Get(context.TODO(), client.ObjectKeyFromObject(computes), computes)).To(Succeed())
+		computes.Data = append(computes.Data, dwsv1alpha7.ComputesData{Name: computeName})
+		return k8sClient.Update(context.TODO(), computes)
+	}).Should(Succeed(), "add compute")
+}
+
+// shareOwner sets the owner labels that lead a Computes change to its NnfAccess.
+func shareOwner(object client.Object, ownerName string) {
+	Eventually(func(g Gomega) error {
+		g.Expect(k8sClient.Get(context.TODO(), client.ObjectKeyFromObject(object), object)).To(Succeed())
+		labels := object.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels[dwsv1alpha7.OwnerKindLabel] = "Workflow"
+		labels[dwsv1alpha7.OwnerNameLabel] = ownerName
+		labels[dwsv1alpha7.OwnerNamespaceLabel] = corev1.NamespaceDefault
+		object.SetLabels(labels)
+		return k8sClient.Update(context.TODO(), object)
+	}).Should(Succeed(), "set owner labels")
+}
 
 func lustreStorageForAccessTest(name string, nodeNames []string) *nnfv1alpha11.NnfStorage {
 	allocationNodes := make([]nnfv1alpha11.NnfStorageAllocationNodes, len(nodeNames))

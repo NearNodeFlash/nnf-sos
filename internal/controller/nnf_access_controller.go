@@ -189,16 +189,19 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var result *ctrl.Result = nil
 
 	if access.Status.State == "mounted" {
+		var mountErr *dwsv1alpha7.ResourceErrorInfo
 		result, err = r.mount(ctx, access, clientList, storageMapping, view)
 		if err != nil {
-			err = dwsv1alpha7.NewResourceError("").WithError(err).WithUserMessage("unable to mount file system on client nodes")
+			mountErr = dwsv1alpha7.NewResourceError("").WithError(err).WithUserMessage("unable to mount file system on client nodes")
 		}
 
 		// Check for fenced computes after every mount attempt. Fence errors
 		// take priority over any transient mount error so that flux can stop
 		// waiting and kill the job.
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
-		if passErr := passError(fenceErr, err, lookupErr); passErr != nil {
+		if passErr := passError(fenceErr, mountErr, lookupErr); passErr != nil {
+			// Ready may be left over from a pass with a different set of clients.
+			access.Status.Ready = false
 			return ctrl.Result{}, passErr
 		}
 	} else {
@@ -217,6 +220,7 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if access.Status.State == "unmounted" {
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
 		if passErr := passError(fenceErr, nil, lookupErr); passErr != nil {
+			access.Status.Ready = false
 			return ctrl.Result{}, passErr
 		}
 	}
@@ -231,14 +235,17 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	return ctrl.Result{}, nil
 }
 
-// passError picks what one pass reports: a fenced compute first, then the mount or unmount
-// failure, then a compute that could not be checked for fencing.
-func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr error, lookupErr *dwsv1alpha7.ResourceErrorInfo) error {
+// passError picks what one pass reports: a fenced compute first, then the more severe of the
+// mount or unmount failure and the compute that could not be checked for fencing. The mount or
+// unmount failure wins a tie.
+func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr *dwsv1alpha7.ResourceErrorInfo, lookupErr *dwsv1alpha7.ResourceErrorInfo) error {
 	if fenceErr != nil {
 		return fenceErr
 	}
 
-	if stateErr != nil {
+	// An unlisted compute normally has no namespace, so creating its ClientMount fails with a
+	// Minor error on every pass. That must not hide the Major error that names the compute.
+	if stateErr != nil && (lookupErr == nil || !moreSevere(lookupErr.Severity, stateErr.Severity)) {
 		return stateErr
 	}
 
@@ -247,6 +254,16 @@ func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr error, lookupEr
 	}
 
 	return nil
+}
+
+func moreSevere(a dwsv1alpha7.ResourceErrorSeverity, b dwsv1alpha7.ResourceErrorSeverity) bool {
+	rank := map[dwsv1alpha7.ResourceErrorSeverity]int{
+		dwsv1alpha7.SeverityMinor: 0,
+		dwsv1alpha7.SeverityMajor: 1,
+		dwsv1alpha7.SeverityFatal: 2,
+	}
+
+	return rank[a] > rank[b]
 }
 
 func (r *NnfAccessReconciler) mount(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientList []string, storageMapping map[string][]dwsv1alpha7.ClientMountInfo, view *accessSystemView) (*ctrl.Result, error) {

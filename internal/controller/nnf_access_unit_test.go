@@ -745,19 +745,24 @@ func TestAccessNodesForError(t *testing.T) {
 
 func TestAccessPassError(t *testing.T) {
 	fenceErr := dwsv1alpha7.NewResourceError("fenced").WithFatal()
-	stateErr := dwsv1alpha7.NewResourceError("mount failed")
+	minorStateErr := dwsv1alpha7.NewResourceError("mount failed")
+	majorStateErr := dwsv1alpha7.NewResourceError("mount failed").WithMajor()
+	fatalStateErr := dwsv1alpha7.NewResourceError("mount failed").WithFatal()
 	lookupErr := dwsv1alpha7.NewResourceError("lookup failed").WithMajor()
 
 	tests := []struct {
 		name      string
 		fenceErr  *dwsv1alpha7.ResourceErrorInfo
-		stateErr  error
+		stateErr  *dwsv1alpha7.ResourceErrorInfo
 		lookupErr *dwsv1alpha7.ResourceErrorInfo
 		want      error
 	}{
-		{name: "a fenced compute comes first", fenceErr: fenceErr, stateErr: stateErr, lookupErr: lookupErr, want: fenceErr},
-		{name: "then the mount or unmount failure", stateErr: stateErr, lookupErr: lookupErr, want: stateErr},
-		{name: "then a failed lookup", lookupErr: lookupErr, want: lookupErr},
+		{name: "a fenced compute comes first", fenceErr: fenceErr, stateErr: fatalStateErr, lookupErr: lookupErr, want: fenceErr},
+		{name: "a failed lookup outranks a less severe mount or unmount failure", stateErr: minorStateErr, lookupErr: lookupErr, want: lookupErr},
+		{name: "the mount or unmount failure wins a tie", stateErr: majorStateErr, lookupErr: lookupErr, want: majorStateErr},
+		{name: "a more severe mount or unmount failure outranks a failed lookup", stateErr: fatalStateErr, lookupErr: lookupErr, want: fatalStateErr},
+		{name: "a mount or unmount failure alone", stateErr: minorStateErr, want: minorStateErr},
+		{name: "a failed lookup alone", lookupErr: lookupErr, want: lookupErr},
 		{name: "nothing wrong", want: nil},
 	}
 
