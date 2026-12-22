@@ -21,6 +21,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -325,8 +327,14 @@ func TestAccessOfflineCheckUnchanged(t *testing.T) {
 	ctx := context.Background()
 	access := accessStubComputeAccess("unmounted")
 
+	// check reports a compute that could not be checked as the error.
 	check := func(stub *accessStubClient, clientMount dwsv1alpha7.ClientMount) (bool, bool, error) {
-		return accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		failures := &lookupFailures{}
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub), failures)
+		if lookupErr := failures.resourceError(); err == nil && lookupErr != nil {
+			err = lookupErr
+		}
+		return offline, fenced, err
 	}
 
 	cases := []struct {
@@ -356,15 +364,21 @@ func TestAccessOfflineCheckUnchanged(t *testing.T) {
 	}
 
 	t.Run("compute under no Rabbit", func(t *testing.T) {
-		_, _, err := check(newAccessStub(), accessStubLustreClientMount(access, "ghost-1"))
-		requireMajorError(t, err, "could not find compute in SystemConfiguration: ghost-1")
+		offline, fenced, err := check(newAccessStub(), accessStubLustreClientMount(access, "ghost-1"))
+		if offline || fenced {
+			t.Fatalf("got (%v, %v), want (false, false)", offline, fenced)
+		}
+		requireMajorDebugMessage(t, err, "Node: ghost-1: compute is not listed in SystemConfiguration")
 	})
 
 	t.Run("Rabbit's Storage missing", func(t *testing.T) {
 		stub := newAccessStub()
 		delete(stub.storages, "rabbit-1")
-		_, _, err := check(stub, accessStubLustreClientMount(access, "compute-1"))
-		requireMajorError(t, err, "could not get Storage")
+		offline, fenced, err := check(stub, accessStubLustreClientMount(access, "compute-1"))
+		if offline || fenced {
+			t.Fatalf("got (%v, %v), want (false, false)", offline, fenced)
+		}
+		requireMajorDebugMessage(t, err, "Node: compute-1: could not get the Storage for the compute's Rabbit (rabbit-1: stub \"rabbit-1\" not found)")
 	})
 
 	t.Run("local file system takes the Rabbit from the device reference", func(t *testing.T) {
@@ -383,7 +397,7 @@ func TestAccessOfflineCheckUnchanged(t *testing.T) {
 		serversAccess.Spec.ClientReference = corev1.ObjectReference{}
 		stub := newAccessStub()
 		clientMount := accessStubLustreClientMount(serversAccess, "ghost-1")
-		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, serversAccess, &clientMount, newAccessSystemView(stub))
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, serversAccess, &clientMount, newAccessSystemView(stub), &lookupFailures{})
 		if offline || fenced || err != nil {
 			t.Fatalf("got (%v, %v, %v), want (false, false, nil)", offline, fenced, err)
 		}
@@ -426,18 +440,62 @@ func TestAccessFencedLookupsUnchanged(t *testing.T) {
 }
 
 func TestAccessLookupFailureError(t *testing.T) {
-	if err := lookupFailureError(nil, nil); err != nil {
+	if err := (&lookupFailures{}).resourceError(); err != nil {
 		t.Fatalf("got %v, want nil", err)
 	}
 
-	requireMajorDebugMessage(t, lookupFailureError([]string{"ghost-2", "ghost-1"}, nil),
-		"Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration")
+	notListed := "Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration"
+	failures := &lookupFailures{notListed: []string{"ghost-2", "ghost-1"}}
+	requireLookupError(t, failures.resourceError(), notListed, notListed)
 
-	requireMajorDebugMessage(t, lookupFailureError(nil, []string{"compute-1"}),
-		"Node: compute-1: could not get the Storage for the compute's Rabbit")
+	// The user message names neither the Rabbits nor the causes.
+	unreadable := "Nodes: compute-[1-3] (3): could not get the Storage for the compute's Rabbit"
+	failures.addStorageUnreadable("rabbit-2", errors.New("timed out"), "compute-3")
+	failures.addStorageUnreadable("rabbit-1", errors.New("not found"), "compute-1", "compute-2")
+	requireLookupError(t, failures.resourceError(), notListed+"; "+unreadable,
+		notListed+"; "+unreadable+" (rabbit-1: not found; rabbit-2: timed out)")
 
-	requireMajorDebugMessage(t, lookupFailureError([]string{"ghost-1"}, []string{"compute-1"}),
-		"Node: ghost-1: compute is not listed in SystemConfiguration; Node: compute-1: could not get the Storage for the compute's Rabbit")
+	many := &lookupFailures{}
+	for i := 1; i <= maxStorageCauses+2; i++ {
+		many.addStorageUnreadable(fmt.Sprintf("rabbit-%d", i), errors.New("not found"), fmt.Sprintf("compute-%d", i))
+	}
+	unreadable = "Nodes: compute-[1-6] (6): could not get the Storage for the compute's Rabbit"
+	requireLookupError(t, many.resourceError(), unreadable,
+		unreadable+" (rabbit-1: not found; rabbit-2: not found; rabbit-3: not found; rabbit-4: not found; and 2 more)")
+}
+
+func TestAccessSupersededLookupIsLogged(t *testing.T) {
+	lookupErr := dwsv1alpha7.NewResourceError("Node: ghost-1: compute is not listed in SystemConfiguration").WithMajor()
+	fenceErr := dwsv1alpha7.NewResourceError("fenced").WithFatal()
+
+	tests := []struct {
+		name      string
+		passErr   error
+		lookupErr *dwsv1alpha7.ResourceErrorInfo
+		logged    bool
+	}{
+		{name: "another error is reported", passErr: fenceErr, lookupErr: lookupErr, logged: true},
+		{name: "the lookup failure is reported", passErr: lookupErr, lookupErr: lookupErr},
+		{name: "no lookup failure", passErr: fenceErr},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{}
+			logger := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
+			logSupersededLookup(logger, tc.passErr, tc.lookupErr)
+
+			if !tc.logged {
+				if len(lines) != 0 {
+					t.Fatalf("got log %v, want none", lines)
+				}
+				return
+			}
+			if len(lines) != 1 || !strings.Contains(lines[0], "Node: ghost-1: compute is not listed in SystemConfiguration") {
+				t.Fatalf("got log %v, want one line naming ghost-1", lines)
+			}
+		})
+	}
 }
 
 // The workflow shows only the user message, so an error without one reaches the user empty.
@@ -489,7 +547,8 @@ func TestAccessGetFencedComputesReportsFailedLookups(t *testing.T) {
 		stub := newAccessStub()
 		delete(stub.storages, "rabbit-2")
 		_, err := accessStubReconciler(stub).getFencedComputes(ctx, access, []string{"compute-1", "compute-3"}, present, newAccessSystemView(stub))
-		requireMajorDebugMessage(t, err, "Node: compute-3: could not get the Storage for the compute's Rabbit")
+		requireLookupError(t, err, "Node: compute-3: could not get the Storage for the compute's Rabbit",
+			"Node: compute-3: could not get the Storage for the compute's Rabbit (rabbit-2: stub \"rabbit-2\" not found)")
 	})
 
 	t.Run("no SystemConfiguration", func(t *testing.T) {
@@ -522,18 +581,63 @@ func TestAccessUnmountReportsFencedLookupFailure(t *testing.T) {
 }
 
 func TestAccessUnmountReportsOfflineCheckFailure(t *testing.T) {
-	stub := newAccessStub()
-	access := accessStubComputeAccess("unmounted")
-	nodes := []string{"compute-1", "ghost-1"}
-	for _, node := range nodes {
-		stub.clientMounts = append(stub.clientMounts, accessStubFinishedClientMount(access, node))
+	notListed := "Node: ghost-1: compute is not listed in SystemConfiguration"
+
+	tests := []struct {
+		name           string
+		nodes          []string
+		missingStorage string
+		userMessage    string
+		debugMessage   string
+	}{
+		{
+			name:         "compute in neither list",
+			nodes:        []string{"compute-1", "ghost-1"},
+			userMessage:  notListed,
+			debugMessage: notListed,
+		},
+		{
+			name:           "two computes on a Rabbit whose Storage is missing",
+			nodes:          []string{"compute-1", "compute-2", "compute-3"},
+			missingStorage: "rabbit-1",
+			userMessage:    "Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit",
+			debugMessage:   "Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit (rabbit-1: stub \"rabbit-1\" not found)",
+		},
+		{
+			name:           "every failure is reported, not only the first",
+			nodes:          []string{"ghost-1", "compute-1", "compute-3"},
+			missingStorage: "rabbit-2",
+			userMessage:    notListed + "; Node: compute-3: could not get the Storage for the compute's Rabbit",
+			debugMessage:   notListed + "; Node: compute-3: could not get the Storage for the compute's Rabbit (rabbit-2: stub \"rabbit-2\" not found)",
+		},
 	}
 
-	ready, err := accessStubReconciler(stub).getClientMountStatus(context.Background(), access, nodes, newAccessSystemView(stub))
-	if ready {
-		t.Fatal("got ready, want not ready")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := newAccessStub()
+			delete(stub.storages, tc.missingStorage)
+			access := accessStubComputeAccess("unmounted")
+			for _, node := range tc.nodes {
+				stub.clientMounts = append(stub.clientMounts, accessStubFinishedClientMount(access, node))
+			}
+
+			ready, err := accessStubReconciler(stub).getClientMountStatus(context.Background(), access, tc.nodes, newAccessSystemView(stub))
+			if ready {
+				t.Fatal("got ready, want not ready")
+			}
+			requireLookupError(t, err, tc.userMessage, tc.debugMessage)
+		})
 	}
-	requireMajorDebugMessage(t, err, "could not find compute in SystemConfiguration: ghost-1")
+}
+
+func TestAccessDeleteReportsOfflineCheckFailure(t *testing.T) {
+	t.Setenv("NNF_CHILD_DELETION_TIMEOUT_SECONDS", "")
+	stub := newAccessStub()
+	access := accessStubComputeAccess("unmounted")
+	stub.clientMounts = []dwsv1alpha7.ClientMount{accessStubFinishedClientMount(access, "ghost-1")}
+
+	err := accessStubReconciler(stub).removeOfflineClientMounts(context.Background(), access, newAccessSystemView(stub))
+	requireMajorDebugMessage(t, err, "Node: ghost-1: compute is not listed in SystemConfiguration")
 }
 
 func TestAccessDetectFencedComputesReportsFailedLookups(t *testing.T) {
@@ -566,7 +670,8 @@ func TestAccessDetectFencedComputesReportsFailedLookups(t *testing.T) {
 		if fenceErr != nil {
 			t.Fatalf("got fence error %v, want nil", fenceErr)
 		}
-		requireMajorDebugMessage(t, lookupErr, "Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit")
+		requireLookupError(t, lookupErr, "Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit",
+			"Nodes: compute-[1-2] (2): could not get the Storage for the compute's Rabbit (rabbit-1: stub \"rabbit-1\" not found)")
 	})
 
 	t.Run("no SystemConfiguration", func(t *testing.T) {
@@ -600,7 +705,7 @@ func TestAccessOfflineCheckSkipsExternalCompute(t *testing.T) {
 	t.Run("external compute has no Rabbit to check", func(t *testing.T) {
 		stub := newAccessStub()
 		clientMount := accessStubLustreClientMount(access, "external-1")
-		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub), &lookupFailures{})
 		if offline || fenced || err != nil {
 			t.Fatalf("got (%v, %v, %v), want (false, false, nil)", offline, fenced, err)
 		}
@@ -613,7 +718,7 @@ func TestAccessOfflineCheckSkipsExternalCompute(t *testing.T) {
 		stub := newAccessStub()
 		stub.systemStatus = accessStubSystemStatus(map[string]dwsv1alpha7.SystemNodeStatus{"external-1": dwsv1alpha7.SystemNodeStatusDisabled})
 		clientMount := accessStubLustreClientMount(access, "external-1")
-		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub), &lookupFailures{})
 		if !offline || fenced || err != nil {
 			t.Fatalf("got (%v, %v, %v), want (true, false, nil)", offline, fenced, err)
 		}
@@ -625,7 +730,7 @@ func TestAccessOfflineCheckSkipsExternalCompute(t *testing.T) {
 			dwsv1alpha7.SystemConfigurationExternalComputeNode{Name: "compute-1"})
 		stub.storages["rabbit-1"] = accessStubStorage("rabbit-1", map[string]dwsv1alpha7.ResourceStatus{"compute-1": dwsv1alpha7.FencedStatus})
 		clientMount := accessStubLustreClientMount(access, "compute-1")
-		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub))
+		offline, fenced, err := accessStubReconciler(stub).checkOfflineOrFencedCompute(ctx, access, &clientMount, newAccessSystemView(stub), &lookupFailures{})
 		if !offline || !fenced || err != nil {
 			t.Fatalf("got (%v, %v, %v), want (true, true, nil)", offline, fenced, err)
 		}
@@ -689,6 +794,14 @@ func requireMajorDebugMessage(t *testing.T, err error, want string) {
 	}
 	if info.Severity != dwsv1alpha7.SeverityMajor {
 		t.Fatalf("got severity %q, want Major", info.Severity)
+	}
+}
+
+func requireLookupError(t *testing.T, err error, userMessage string, debugMessage string) {
+	t.Helper()
+	requireMajorDebugMessage(t, err, debugMessage)
+	if got := err.(*dwsv1alpha7.ResourceErrorInfo).UserMessage; got != userMessage {
+		t.Fatalf("got user message %q, want %q", got, userMessage)
 	}
 }
 

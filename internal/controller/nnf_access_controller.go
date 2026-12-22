@@ -70,6 +70,9 @@ const (
 
 	// maxFoldedRanges bounds the node list in an error, so it stays small for a job of any size
 	maxFoldedRanges = 64
+
+	// maxStorageCauses bounds the Rabbits named in a debug message when many Storages cannot be read
+	maxStorageCauses = 4
 )
 
 //+kubebuilder:rbac:groups=nnf.cray.hpe.com,resources=nnfaccesses,verbs=get;list;watch;create;update;patch;delete
@@ -200,6 +203,8 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// waiting and kill the job.
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
 		if passErr := passError(fenceErr, mountErr, lookupErr); passErr != nil {
+			logSupersededLookup(log, passErr, lookupErr)
+
 			// Ready may be left over from a pass with a different set of clients.
 			access.Status.Ready = false
 			return ctrl.Result{}, passErr
@@ -220,6 +225,7 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if access.Status.State == "unmounted" {
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
 		if passErr := passError(fenceErr, nil, lookupErr); passErr != nil {
+			logSupersededLookup(log, passErr, lookupErr)
 			access.Status.Ready = false
 			return ctrl.Result{}, passErr
 		}
@@ -254,6 +260,13 @@ func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr *dwsv1alpha7.Re
 	}
 
 	return nil
+}
+
+// logSupersededLookup keeps a lookup failure in the log when the pass reports another error.
+func logSupersededLookup(log logr.Logger, passErr error, lookupErr *dwsv1alpha7.ResourceErrorInfo) {
+	if lookupErr != nil && passErr != error(lookupErr) {
+		log.Info("compute lookup failure superseded by another error", "Severity", lookupErr.Severity, "Message", lookupErr.Error())
+	}
 }
 
 func moreSevere(a dwsv1alpha7.ResourceErrorSeverity, b dwsv1alpha7.ResourceErrorSeverity) bool {
@@ -1403,12 +1416,14 @@ func clientMountAtState(clientMount *dwsv1alpha7.ClientMount, state string) bool
 // Any error a dropped ClientMount carries is dropped with it. The file system won't be remounted
 // if the compute comes back since spec.desiredState is "unmounted". Reconcile detects fenced
 // computes and reports the error after unmount completes.
+// The error names every compute that could not be checked, since none of them is assumed offline.
 func (r *NnfAccessReconciler) dropOfflineClientMounts(ctx context.Context, access *nnfv1alpha11.NnfAccess, clientMounts []dwsv1alpha7.ClientMount, view *accessSystemView) ([]dwsv1alpha7.ClientMount, []string, []string, error) {
 	pending := []dwsv1alpha7.ClientMount{}
 	fencedNodes := []string{}
 	offlineNodes := []string{}
+	failures := &lookupFailures{}
 	for _, clientMount := range clientMounts {
-		offline, fenced, err := r.checkOfflineOrFencedCompute(ctx, access, &clientMount, view)
+		offline, fenced, err := r.checkOfflineOrFencedCompute(ctx, access, &clientMount, view, failures)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1424,6 +1439,10 @@ func (r *NnfAccessReconciler) dropOfflineClientMounts(ctx context.Context, acces
 		}
 
 		pending = append(pending, clientMount)
+	}
+
+	if lookupErr := failures.resourceError(); lookupErr != nil {
+		return nil, nil, nil, lookupErr
 	}
 
 	return pending, fencedNodes, offlineNodes, nil
@@ -1468,9 +1487,14 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 	// For each ClientMount, check whether the Compute node is marked as "Offline". If it is,
 	// remove the NnfClientMount finalizer and update the resource
 	for _, clientMount := range clientMountList.Items {
-		offline, _, err := r.checkOfflineOrFencedCompute(ctx, nnfAccess, &clientMount, view)
+		failures := &lookupFailures{}
+		offline, _, err := r.checkOfflineOrFencedCompute(ctx, nnfAccess, &clientMount, view, failures)
 		if err != nil {
 			return err
+		}
+
+		if lookupErr := failures.resourceError(); lookupErr != nil {
+			return lookupErr
 		}
 
 		if !offline {
@@ -1496,7 +1520,8 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 // It also checks the SystemStatus resource to see if the compute node is marked as Disabled.
 // Returns (offline, fenced, error) where offline indicates the node is offline/disabled/fenced,
 // and fenced specifically indicates a STONITH fence event occurred.
-func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (bool, bool, error) {
+// A compute that could not be checked is added to failures and returned as neither.
+func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, nnfAccess *nnfv1alpha11.NnfAccess, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView, failures *lookupFailures) (bool, bool, error) {
 	if nnfAccess.Spec.ClientReference == (corev1.ObjectReference{}) {
 		return false, false, nil
 	}
@@ -1504,19 +1529,19 @@ func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, n
 	computeName := clientMount.GetNamespace()
 
 	// Find the name of the Rabbit attached to the compute node
-	rabbitName, external, err := r.getRabbitFromClientMount(ctx, clientMount, view)
+	rabbitName, found, err := r.getRabbitFromClientMount(ctx, clientMount, view)
 	if err != nil {
 		return false, false, err
 	}
 
-	// An external compute has no Rabbit, so there is no Storage that describes it.
-	if !external {
+	if found {
 		// Get the Storage resource for the Rabbit
 		// The Storage controller syncs compute node status from NnfNode.Status.Servers to Storage.Status.Access.Computes
 		// This includes marking fenced compute nodes
 		storage, err := view.storageForRabbit(ctx, rabbitName)
 		if err != nil {
-			return false, false, dwsv1alpha7.NewResourceError("could not get Storage %v", types.NamespacedName{Name: rabbitName, Namespace: corev1.NamespaceDefault}).WithError(err).WithMajor()
+			failures.addStorageUnreadable(rabbitName, err, computeName)
+			return false, false, nil
 		}
 
 		// Check the status of the compute node in the Storage resource to determine if it's offline or fenced
@@ -1531,6 +1556,10 @@ func (r *NnfAccessReconciler) checkOfflineOrFencedCompute(ctx context.Context, n
 				break
 			}
 		}
+	} else if external, _ := view.isExternalCompute(ctx, computeName); !external {
+		// Only an external compute has no Rabbit, and so no Storage that describes it.
+		failures.notListed = append(failures.notListed, computeName)
+		return false, false, nil
 	}
 
 	// Don't rely on the SystemStatus existing. If it's not there, the compute node isn't offline
@@ -1569,8 +1598,7 @@ func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnf
 
 	// For each missing client, check if it's fenced by looking at the Storage resource
 	fencedComputes := []string{}
-	notListed := []string{}
-	storageUnreadable := []string{}
+	failures := &lookupFailures{}
 	for _, computeName := range missingClients {
 		rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
 		if err != nil {
@@ -1580,14 +1608,14 @@ func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnf
 		if !found {
 			// An external compute has no Rabbit, so it cannot be fenced.
 			if external, _ := view.isExternalCompute(ctx, computeName); !external {
-				notListed = append(notListed, computeName)
+				failures.notListed = append(failures.notListed, computeName)
 			}
 			continue
 		}
 
 		storage, err := view.storageForRabbit(ctx, rabbitName)
 		if err != nil {
-			storageUnreadable = append(storageUnreadable, computeName)
+			failures.addStorageUnreadable(rabbitName, err, computeName)
 			continue
 		}
 
@@ -1603,32 +1631,70 @@ func (r *NnfAccessReconciler) getFencedComputes(ctx context.Context, access *nnf
 	}
 
 	// A compute that could not be checked would leave the caller waiting on it forever.
-	if lookupErr := lookupFailureError(notListed, storageUnreadable); lookupErr != nil {
+	if lookupErr := failures.resourceError(); lookupErr != nil {
 		return nil, lookupErr
 	}
 
 	return fencedComputes, nil
 }
 
-// lookupFailureError names the computes that could not be checked for fencing, or returns nil.
-func lookupFailureError(notListed []string, storageUnreadable []string) *dwsv1alpha7.ResourceErrorInfo {
-	messages := []string{}
-	if len(notListed) > 0 {
-		messages = append(messages, nodesForError(notListed)+": compute is not listed in SystemConfiguration")
+// lookupFailures collects the computes that could not be checked for fencing.
+type lookupFailures struct {
+	notListed         []string
+	storageUnreadable []string
+	storageErrs       map[string]error
+}
+
+func (f *lookupFailures) addStorageUnreadable(rabbit string, err error, computes ...string) {
+	f.storageUnreadable = append(f.storageUnreadable, computes...)
+	if f.storageErrs == nil {
+		f.storageErrs = map[string]error{}
+	}
+	f.storageErrs[rabbit] = err
+}
+
+// resourceError names the computes, or returns nil. Only the debug message names the Rabbits
+// and why their Storage could not be read.
+func (f *lookupFailures) resourceError() *dwsv1alpha7.ResourceErrorInfo {
+	userMessages := []string{}
+	debugMessages := []string{}
+	if len(f.notListed) > 0 {
+		message := nodesForError(f.notListed) + ": compute is not listed in SystemConfiguration"
+		userMessages = append(userMessages, message)
+		debugMessages = append(debugMessages, message)
 	}
 
-	if len(storageUnreadable) > 0 {
-		messages = append(messages, nodesForError(storageUnreadable)+": could not get the Storage for the compute's Rabbit")
+	if len(f.storageUnreadable) > 0 {
+		message := nodesForError(f.storageUnreadable) + ": could not get the Storage for the compute's Rabbit"
+		userMessages = append(userMessages, message)
+		debugMessages = append(debugMessages, fmt.Sprintf("%s (%s)", message, f.storageCauses()))
 	}
 
-	if len(messages) == 0 {
+	if len(userMessages) == 0 {
 		return nil
 	}
 
 	// The workflow shows only the user message, so it has to name the computes too.
-	message := strings.Join(messages, "; ")
+	return dwsv1alpha7.NewResourceError("%s", strings.Join(debugMessages, "; ")).WithUserMessage("%s", strings.Join(userMessages, "; ")).WithMajor()
+}
 
-	return dwsv1alpha7.NewResourceError("%s", message).WithUserMessage("%s", message).WithMajor()
+func (f *lookupFailures) storageCauses() string {
+	rabbits := make([]string, 0, len(f.storageErrs))
+	for rabbit := range f.storageErrs {
+		rabbits = append(rabbits, rabbit)
+	}
+	slices.Sort(rabbits)
+
+	causes := []string{}
+	for i, rabbit := range rabbits {
+		if i == maxStorageCauses {
+			causes = append(causes, fmt.Sprintf("and %d more", len(rabbits)-i))
+			break
+		}
+		causes = append(causes, fmt.Sprintf("%s: %v", rabbit, f.storageErrs[rabbit]))
+	}
+
+	return strings.Join(causes, "; ")
 }
 
 // detectFencedComputes checks if any computes associated with this access have been fenced.
@@ -1641,8 +1707,7 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 		return nil, nil
 	}
 
-	notListed := []string{}
-	storageUnreadable := []string{}
+	failures := &lookupFailures{}
 
 	// Group computes by Rabbit to minimize Storage lookups
 	rabbitComputes := make(map[string][]string)
@@ -1656,7 +1721,7 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 		if !found {
 			// An external compute has no Rabbit, so it cannot be fenced.
 			if external, _ := view.isExternalCompute(ctx, computeName); !external {
-				notListed = append(notListed, computeName)
+				failures.notListed = append(failures.notListed, computeName)
 			}
 			continue
 		}
@@ -1668,7 +1733,7 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 	for rabbitName, computes := range rabbitComputes {
 		storage, err := view.storageForRabbit(ctx, rabbitName)
 		if err != nil {
-			storageUnreadable = append(storageUnreadable, computes...)
+			failures.addStorageUnreadable(rabbitName, err, computes...)
 			continue
 		}
 
@@ -1682,7 +1747,7 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 		}
 	}
 
-	lookupErr = lookupFailureError(notListed, storageUnreadable)
+	lookupErr = failures.resourceError()
 
 	if len(fencedComputes) == 0 {
 		return nil, lookupErr
@@ -1696,35 +1761,15 @@ func (r *NnfAccessReconciler) detectFencedComputes(ctx context.Context, access *
 }
 
 // getRabbitFromClientMount finds the name of the Rabbit that is physically connected to the ClientMount's
-// compute node. external is true, with no Rabbit name, for an external compute.
-func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (rabbitName string, external bool, err error) {
+// compute node. found is false, with no Rabbit name, when no Rabbit lists the compute.
+func (r *NnfAccessReconciler) getRabbitFromClientMount(ctx context.Context, clientMount *dwsv1alpha7.ClientMount, view *accessSystemView) (rabbitName string, found bool, err error) {
 	// If the ClientMount has a block device reference that points to an NnNodeStorage, use the namespace of the NnfNodeStorage
 	// as the Rabbit name
 	if clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Kind == reflect.TypeOf(nnfv1alpha11.NnfNodeStorage{}).Name() {
-		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, false, nil
+		return clientMount.Spec.Mounts[0].Device.DeviceReference.ObjectReference.Namespace, true, nil
 	}
 
-	computeName := clientMount.GetNamespace()
-
-	rabbitName, found, err := view.rabbitForCompute(ctx, computeName)
-	if err != nil {
-		return "", false, err
-	}
-
-	if found {
-		return rabbitName, false, nil
-	}
-
-	external, err = view.isExternalCompute(ctx, computeName)
-	if err != nil {
-		return "", false, err
-	}
-
-	if !external {
-		return "", false, errComputeNotListed(computeName)
-	}
-
-	return "", true, nil
+	return view.rabbitForCompute(ctx, clientMount.GetNamespace())
 }
 
 // For rabbit mounts, use unique index mount directories that consist of <namespace>-<index>.  These

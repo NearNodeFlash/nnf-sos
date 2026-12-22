@@ -158,7 +158,3 @@ func (v *accessSystemView) computeDisabled(ctx context.Context, compute string) 
 
 	return v.systemStatus.Data.Nodes[compute] == dwsv1alpha7.SystemNodeStatusDisabled
 }
-
-func errComputeNotListed(compute string) *dwsv1alpha7.ResourceErrorInfo {
-	return dwsv1alpha7.NewResourceError("could not find compute in SystemConfiguration: %s", compute).WithMajor()
-}
