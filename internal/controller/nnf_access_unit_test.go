@@ -492,35 +492,40 @@ func TestAccessLookupFailureError(t *testing.T) {
 		unreadable+" (rabbit-1: not found; rabbit-2: not found; rabbit-3: not found; rabbit-4: not found; and 2 more)")
 }
 
-func TestAccessSupersededLookupIsLogged(t *testing.T) {
-	lookupErr := dwsv1alpha7.NewResourceError("Node: ghost-1: compute is not listed in SystemConfiguration").WithMajor()
+func TestAccessSupersededErrorsAreLogged(t *testing.T) {
+	const lookupMessage = "Node: ghost-1: compute is not listed in SystemConfiguration"
+	const mountMessage = "could not list ClientMounts"
+	lookupErr := dwsv1alpha7.NewResourceError(lookupMessage).WithMajor()
+	mountErr := dwsv1alpha7.NewResourceError(mountMessage)
 	fenceErr := dwsv1alpha7.NewResourceError("fenced").WithFatal()
 
 	tests := []struct {
 		name      string
 		passErr   error
+		mountErr  *dwsv1alpha7.ResourceErrorInfo
 		lookupErr *dwsv1alpha7.ResourceErrorInfo
-		logged    bool
+		logged    []string
 	}{
-		{name: "another error is reported", passErr: fenceErr, lookupErr: lookupErr, logged: true},
-		{name: "the lookup failure is reported", passErr: lookupErr, lookupErr: lookupErr},
-		{name: "no lookup failure", passErr: fenceErr},
+		{name: "a fenced compute is reported", passErr: fenceErr, mountErr: mountErr, lookupErr: lookupErr, logged: []string{mountMessage, lookupMessage}},
+		{name: "the lookup failure is reported", passErr: lookupErr, mountErr: mountErr, lookupErr: lookupErr, logged: []string{mountMessage}},
+		{name: "the mount failure is reported", passErr: mountErr, mountErr: mountErr, lookupErr: lookupErr, logged: []string{lookupMessage}},
+		{name: "the only error is reported", passErr: lookupErr, lookupErr: lookupErr},
+		{name: "nothing else was found", passErr: fenceErr},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := []string{}
 			logger := funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{})
-			logSupersededLookup(logger, tc.passErr, tc.lookupErr)
+			logSuperseded(logger, tc.passErr, tc.mountErr, tc.lookupErr)
 
-			if !tc.logged {
-				if len(lines) != 0 {
-					t.Fatalf("got log %v, want none", lines)
-				}
-				return
+			if len(lines) != len(tc.logged) {
+				t.Fatalf("got log %v, want %d lines", lines, len(tc.logged))
 			}
-			if len(lines) != 1 || !strings.Contains(lines[0], "Node: ghost-1: compute is not listed in SystemConfiguration") {
-				t.Fatalf("got log %v, want one line naming ghost-1", lines)
+			for i, message := range tc.logged {
+				if !strings.Contains(lines[i], message) {
+					t.Fatalf("got log line %q, want it to contain %q", lines[i], message)
+				}
 			}
 		})
 	}

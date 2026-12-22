@@ -203,7 +203,7 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		// waiting and kill the job.
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
 		if passErr := passError(fenceErr, mountErr, lookupErr); passErr != nil {
-			logSupersededLookup(log, passErr, lookupErr)
+			logSuperseded(log, passErr, mountErr, lookupErr)
 
 			// Ready may be left over from a pass with a different set of clients.
 			access.Status.Ready = false
@@ -225,7 +225,7 @@ func (r *NnfAccessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if access.Status.State == "unmounted" {
 		fenceErr, lookupErr := r.detectFencedComputes(ctx, access, clientList, view)
 		if passErr := passError(fenceErr, nil, lookupErr); passErr != nil {
-			logSupersededLookup(log, passErr, lookupErr)
+			logSuperseded(log, passErr, lookupErr)
 			access.Status.Ready = false
 			return ctrl.Result{}, passErr
 		}
@@ -262,10 +262,12 @@ func passError(fenceErr *dwsv1alpha7.ResourceErrorInfo, stateErr *dwsv1alpha7.Re
 	return nil
 }
 
-// logSupersededLookup keeps a lookup failure in the log when the pass reports another error.
-func logSupersededLookup(log logr.Logger, passErr error, lookupErr *dwsv1alpha7.ResourceErrorInfo) {
-	if lookupErr != nil && passErr != error(lookupErr) {
-		log.Info("compute lookup failure superseded by another error", "Severity", lookupErr.Severity, "Message", lookupErr.Error())
+// logSuperseded keeps in the log the errors a pass found but did not report.
+func logSuperseded(log logr.Logger, passErr error, found ...*dwsv1alpha7.ResourceErrorInfo) {
+	for _, err := range found {
+		if err != nil && passErr != error(err) {
+			log.Info("error superseded by another error", "Severity", err.Severity, "Message", err.Error())
+		}
 	}
 }
 
