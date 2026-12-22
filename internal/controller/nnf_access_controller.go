@@ -1491,15 +1491,11 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 
 	// For each ClientMount, check whether the Compute node is marked as "Offline". If it is,
 	// remove the NnfClientMount finalizer and update the resource
+	failures := &lookupFailures{}
 	for _, clientMount := range clientMountList.Items {
-		failures := &lookupFailures{}
 		offline, _, err := r.checkOfflineOrFencedCompute(ctx, nnfAccess, &clientMount, view, failures)
 		if err != nil {
 			return err
-		}
-
-		if lookupErr := failures.resourceError(); lookupErr != nil {
-			return lookupErr
 		}
 
 		if !offline {
@@ -1515,6 +1511,11 @@ func (r *NnfAccessReconciler) removeOfflineClientMounts(ctx context.Context, nnf
 				return dwsv1alpha7.NewResourceError("could not update ClientMount to remove finalizer for offline compute: %v", client.ObjectKeyFromObject(&clientMount)).WithError(err)
 			}
 		}
+	}
+
+	// Reported last, so a compute that could not be checked does not hold up the offline ones.
+	if lookupErr := failures.resourceError(); lookupErr != nil {
+		return lookupErr
 	}
 
 	return nil

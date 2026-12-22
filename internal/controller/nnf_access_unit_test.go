@@ -40,6 +40,7 @@ import (
 )
 
 // accessStubClient serves fixed objects, answers NotFound for anything else, and counts Gets by kind.
+// updates holds the finalizers each updated object was written with, by namespace.
 type accessStubClient struct {
 	client.Client
 	systemConfiguration *dwsv1alpha7.SystemConfiguration
@@ -47,6 +48,12 @@ type accessStubClient struct {
 	systemStatus        *dwsv1alpha7.SystemStatus
 	clientMounts        []dwsv1alpha7.ClientMount
 	gets                map[string]int
+	updates             map[string][]string
+}
+
+func (c *accessStubClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	c.updates[obj.GetNamespace()] = obj.GetFinalizers()
+	return nil
 }
 
 func (c *accessStubClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -106,7 +113,8 @@ func newAccessStub() *accessStubClient {
 			"rabbit-1": accessStubStorage("rabbit-1", nil),
 			"rabbit-2": accessStubStorage("rabbit-2", nil),
 		},
-		gets: map[string]int{},
+		gets:    map[string]int{},
+		updates: map[string][]string{},
 	}
 }
 
@@ -653,11 +661,19 @@ func TestAccessUnmountReportsOfflineCheckFailure(t *testing.T) {
 func TestAccessDeleteReportsOfflineCheckFailure(t *testing.T) {
 	t.Setenv("NNF_CHILD_DELETION_TIMEOUT_SECONDS", "")
 	stub := newAccessStub()
+	stub.storages["rabbit-2"] = accessStubStorage("rabbit-2", map[string]dwsv1alpha7.ResourceStatus{"compute-3": dwsv1alpha7.OfflineStatus})
 	access := accessStubComputeAccess("unmounted")
-	stub.clientMounts = []dwsv1alpha7.ClientMount{accessStubFinishedClientMount(access, "ghost-1")}
+	for _, node := range []string{"ghost-1", "compute-1", "compute-3", "ghost-2"} {
+		stub.clientMounts = append(stub.clientMounts, accessStubFinishedClientMount(access, node))
+	}
 
 	err := accessStubReconciler(stub).removeOfflineClientMounts(context.Background(), access, newAccessSystemView(stub))
-	requireMajorDebugMessage(t, err, "Node: ghost-1: compute is not listed in SystemConfiguration")
+	requireMajorDebugMessage(t, err, "Nodes: ghost-[1-2] (2): compute is not listed in SystemConfiguration")
+
+	// Only the offline compute loses its finalizer, though it follows a compute that could not be checked.
+	if finalizers, updated := stub.updates["compute-3"]; !updated || len(finalizers) != 0 || len(stub.updates) != 1 {
+		t.Fatalf("got updates %v, want only compute-3 with no finalizers", stub.updates)
+	}
 }
 
 func TestAccessDetectFencedComputesReportsFailedLookups(t *testing.T) {
